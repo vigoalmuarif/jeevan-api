@@ -7,12 +7,16 @@ namespace Modules\ExtPurchaseRequest\Providers;
 use Illuminate\Foundation\Support\Providers\EventServiceProvider as ServiceProvider;
 use Modules\ExtPurchaseRequest\Listeners\ReleasePurchaseRequestLinks;
 use Modules\Purchase\Events\PurchaseOrderCancelled;
+use Modules\Purchase\Events\PurchaseOrderClosed;
 use Modules\Purchase\Events\PurchaseOrderDeleted;
 
 class EventServiceProvider extends ServiceProvider
 {
     protected $listen = [
         PurchaseOrderCancelled::class => [
+            ReleasePurchaseRequestLinks::class,
+        ],
+        PurchaseOrderClosed::class => [
             ReleasePurchaseRequestLinks::class,
         ],
         PurchaseOrderDeleted::class => [

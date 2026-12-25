@@ -1,17 +1,20 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Purchase\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
-use Illuminate\Validation\Rule;
+use Illuminate\Http\Response;
 use Modules\Core\Abstracts\BaseController;
-use Modules\Core\Helpers\MerchantContext;
 use Modules\Purchase\Http\Requests\GoodsReceiptIndexRequest;
+use Modules\Purchase\Http\Requests\GoodsReceiptProductUnitsRequest;
 use Modules\Purchase\Http\Requests\StoreGoodsReceiptRequest;
 use Modules\Purchase\Http\Requests\VoidGoodsReceiptRequest;
 use Modules\Purchase\Services\GoodsReceiptService;
+use Modules\Purchase\Services\PurchasePdfService;
 use Modules\Purchase\Transformers\GoodsReceiptListResource;
 use Modules\Purchase\Transformers\GoodsReceiptResource;
 
@@ -26,25 +29,19 @@ class GoodsReceiptController extends BaseController
         );
     }
 
+    public function summary(Request $request): JsonResponse
+    {
+        return $this->success($this->goodsReceipts->getSummary($request));
+    }
+
     public function options(): JsonResponse
     {
         return $this->success($this->goodsReceipts->getOptions());
     }
 
-    public function productUnits(Request $request): JsonResponse
+    public function productUnits(GoodsReceiptProductUnitsRequest $request): JsonResponse
     {
-        $merchantId = MerchantContext::id();
-        $validated = $request->validate([
-            'search' => ['nullable', 'string', 'max:100'],
-            'supplier_id' => [
-                'nullable',
-                'integer',
-                Rule::exists('suppliers', 'id')
-                    ->where('merchant_id', $merchantId)
-                    ->where('is_active', true)
-                    ->whereNull('deleted_at'),
-            ],
-        ]);
+        $validated = $request->validated();
 
         return $this->success(
             $this->goodsReceipts->searchProductUnits(
@@ -73,11 +70,7 @@ class GoodsReceiptController extends BaseController
     public function update(StoreGoodsReceiptRequest $request, int $goodsReceipt): JsonResponse
     {
         $data = $request->validated();
-        $this->goodsReceipts->update(
-            \Modules\Purchase\Models\GoodsReceipt::query()->findOrFail($goodsReceipt),
-            $data,
-            $data['items']
-        );
+        $this->goodsReceipts->update($goodsReceipt, $data, $data['items']);
 
         return $this->success(
             new GoodsReceiptResource($this->goodsReceipts->find($goodsReceipt)),
@@ -87,14 +80,14 @@ class GoodsReceiptController extends BaseController
 
     public function destroy(int $goodsReceipt): JsonResponse
     {
-        $this->goodsReceipts->delete(\Modules\Purchase\Models\GoodsReceipt::query()->findOrFail($goodsReceipt));
+        $this->goodsReceipts->delete($goodsReceipt);
 
         return $this->noContent();
     }
 
     public function post(int $goodsReceipt): JsonResponse
     {
-        $this->goodsReceipts->post(\Modules\Purchase\Models\GoodsReceipt::query()->findOrFail($goodsReceipt));
+        $this->goodsReceipts->post($goodsReceipt);
 
         return $this->success(
             new GoodsReceiptResource($this->goodsReceipts->find($goodsReceipt)),
@@ -104,10 +97,7 @@ class GoodsReceiptController extends BaseController
 
     public function void(VoidGoodsReceiptRequest $request, int $goodsReceipt): JsonResponse
     {
-        $this->goodsReceipts->void(
-            \Modules\Purchase\Models\GoodsReceipt::query()->findOrFail($goodsReceipt),
-            $request->validated('void_reason')
-        );
+        $this->goodsReceipts->void($goodsReceipt, $request->validated('void_reason'));
 
         return $this->success(
             new GoodsReceiptResource($this->goodsReceipts->find($goodsReceipt)),
@@ -115,7 +105,7 @@ class GoodsReceiptController extends BaseController
         );
     }
 
-    public function pdf(Request $request, int $goodsReceipt, \Modules\Purchase\Services\PurchasePdfService $pdfs): \Illuminate\Http\Response
+    public function pdf(Request $request, int $goodsReceipt, PurchasePdfService $pdfs): Response
     {
         [$pdf, $filename] = $pdfs->goodsReceipt($goodsReceipt);
 

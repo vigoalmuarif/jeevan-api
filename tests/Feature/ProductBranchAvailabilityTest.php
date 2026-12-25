@@ -128,6 +128,7 @@ class ProductBranchAvailabilityTest extends TestCase
             $table->string('reason')->nullable();
             $table->boolean('is_active')->default(true);
             $table->timestamps();
+            $table->unique(['branch_id', 'product_variant_id'], 'branch_product_override_unique');
         });
 
         Schema::create('branch_active_products', function (Blueprint $table) {

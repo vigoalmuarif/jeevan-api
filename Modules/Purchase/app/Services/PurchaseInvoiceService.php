@@ -88,6 +88,7 @@ class PurchaseInvoiceService
                 'id',
                 'document_number',
                 'invoice_type',
+                'branch_id',
                 'supplier_invoice_number',
                 'supplier_id',
                 'supplier_name',
@@ -95,6 +96,8 @@ class PurchaseInvoiceService
                 'due_date',
                 'status',
                 'payment_status',
+                'matching_status',
+                'price_variance_total',
                 'grand_total',
                 'paid_amount',
                 'balance_amount',
@@ -103,12 +106,14 @@ class PurchaseInvoiceService
             ],
             allowedFilters: [
                 AllowedFilter::exact('supplier_id', 'purchase_invoices.supplier_id'),
+                AllowedFilter::exact('branch_id', 'purchase_invoices.branch_id'),
                 AllowedFilter::exact('invoice_type', 'purchase_invoices.invoice_type'),
                 AllowedFilter::exact('status', 'purchase_invoices.status'),
                 AllowedFilter::exact('payment_status', 'purchase_invoices.payment_status'),
+                AllowedFilter::exact('matching_status', 'purchase_invoices.matching_status'),
                 $overdue,
-                AllowedFilter::callback('invoice_date_from', fn(Builder $q, mixed $v) => $q->whereDate('purchase_invoices.invoice_date', '>=', $v)),
-                AllowedFilter::callback('invoice_date_to', fn(Builder $q, mixed $v) => $q->whereDate('purchase_invoices.invoice_date', '<=', $v)),
+                AllowedFilter::callback('invoice_date_from', fn (Builder $q, mixed $v) => $q->whereDate('purchase_invoices.invoice_date', '>=', $v)),
+                AllowedFilter::callback('invoice_date_to', fn (Builder $q, mixed $v) => $q->whereDate('purchase_invoices.invoice_date', '<=', $v)),
             ],
             allowedSorts: [
                 'purchase_invoices.document_number',
@@ -132,6 +137,7 @@ class PurchaseInvoiceService
                 'purchase_invoices.id',
                 'purchase_invoices.document_number',
                 'purchase_invoices.invoice_type',
+                'purchase_invoices.branch_id',
                 'purchase_invoices.supplier_invoice_number',
                 'purchase_invoices.supplier_id',
                 'suppliers.name as supplier_name',
@@ -139,6 +145,8 @@ class PurchaseInvoiceService
                 'purchase_invoices.due_date',
                 'purchase_invoices.status',
                 'purchase_invoices.payment_status',
+                'purchase_invoices.matching_status',
+                'purchase_invoices.price_variance_total',
                 'purchase_invoices.grand_total',
                 'purchase_invoices.paid_amount',
                 'purchase_invoices.balance_amount',
@@ -163,6 +171,7 @@ class PurchaseInvoiceService
         $invoice = PurchaseInvoice::query()
             ->where('merchant_id', $merchantId)
             ->with([
+                'supplier:id,name',
                 'creator:id,name',
                 'updater:id,name',
                 'poster:id,name',
@@ -170,15 +179,21 @@ class PurchaseInvoiceService
             ])
             ->findOrFail($id);
 
-        $supplier = DB::table('suppliers')
-            ->where('merchant_id', $merchantId)
-            ->where('id', $invoice->supplier_id)
-            ->first(['id', 'name']);
+        $supplier = $invoice->supplier;
 
         $items = DB::table('purchase_invoice_items as item')
-            ->leftJoin('goods_receipts as gr', 'gr.id', '=', 'item.goods_receipt_id')
-            ->leftJoin('product_variants as pv', 'pv.id', '=', 'item.product_variant_id')
-            ->leftJoin('products as p', 'p.id', '=', 'pv.product_id')
+            ->leftJoin('goods_receipts as gr', function ($join) use ($merchantId) {
+                $join->on('gr.id', '=', 'item.goods_receipt_id')
+                    ->where('gr.merchant_id', '=', $merchantId);
+            })
+            ->leftJoin('product_variants as pv', function ($join) use ($merchantId) {
+                $join->on('pv.id', '=', 'item.product_variant_id')
+                    ->where('pv.merchant_id', '=', $merchantId);
+            })
+            ->leftJoin('products as p', function ($join) use ($merchantId) {
+                $join->on('p.id', '=', 'pv.product_id')
+                    ->where('p.merchant_id', '=', $merchantId);
+            })
             ->leftJoin('units as u', 'u.id', '=', 'item.unit_id')
             ->where('item.merchant_id', $merchantId)
             ->where('item.purchase_invoice_id', $invoice->id)
@@ -285,6 +300,7 @@ class PurchaseInvoiceService
 
         $returns = $returns->map(function ($ret) use ($returnItemsByReturnId) {
             $ret->items = $returnItemsByReturnId->get($ret->id, collect())->values();
+
             return $ret;
         });
 
@@ -328,7 +344,7 @@ class PurchaseInvoiceService
             'updated_by_name' => $invoice->updater?->name,
             'created_at' => $invoice->created_at,
             'updated_at' => $invoice->updated_at,
-            'receipts' => $items->filter(fn($i) => $i->goods_receipt_id !== null)->unique('goods_receipt_id')->map(fn($i) => [
+            'receipts' => $items->filter(fn ($i) => $i->goods_receipt_id !== null)->unique('goods_receipt_id')->map(fn ($i) => [
                 'id' => $i->goods_receipt_id,
                 'document_number' => $i->goods_receipt_number,
                 'receipt_date' => $i->receipt_date,
@@ -339,40 +355,135 @@ class PurchaseInvoiceService
         ];
     }
 
-    /** Penerimaan yang siap difakturkan untuk satu supplier (bahan pilihan pada form faktur). */
-    public function invoiceableReceipts(int $supplierId): Collection
+    /** Penerimaan yang siap difakturkan untuk satu supplier (kompatibilitas pemanggil Collection). */
+    public function invoiceableReceipts(int $supplierId, ?string $search = null, int $limit = 100): Collection
     {
-        $this->requireMerchant();
+        $merchantId = $this->requireMerchant();
+        $receipts = $this->buildInvoiceableReceiptsQuery($supplierId, $search)
+            ->limit(max(1, min($limit, 100)))
+            ->get($this->invoiceableReceiptColumns());
 
-        return GoodsReceipt::query()
+        return $this->hydrateInvoiceableReceipts($merchantId, $receipts);
+    }
+
+    /** Daftar GR siap difakturkan terpaginasi + searchable untuk form faktur bervolume besar. */
+    public function invoiceableReceiptsPaginated(
+        int $supplierId,
+        ?string $search = null,
+        int $perPage = 50,
+        int $page = 1,
+    ): LengthAwarePaginator {
+        $merchantId = $this->requireMerchant();
+        $safePerPage = max(1, min($perPage, 100));
+        $safePage = max(1, $page);
+
+        $paginator = $this->buildInvoiceableReceiptsQuery($supplierId, $search)
+            ->paginate($safePerPage, $this->invoiceableReceiptColumns(), 'page', $safePage);
+
+        $hydrated = $this->hydrateInvoiceableReceipts($merchantId, $paginator->getCollection());
+
+        return $paginator->setCollection($hydrated);
+    }
+
+    private function buildInvoiceableReceiptsQuery(int $supplierId, ?string $search = null): Builder
+    {
+        $query = GoodsReceipt::query()
             ->uninvoiced()
             ->where('supplier_id', $supplierId)
             ->with('warehouse:id,name')
             ->orderBy('receipt_date')
-            ->orderBy('id')
-            ->limit(100)
-            ->get([
-                'id',
-                'document_number',
-                'receipt_date',
-                'delivery_note_number',
-                'warehouse_id',
-                'items_subtotal',
-                'discount_amount',
-                'tax_amount',
-                'grand_total'
-            ])
-            ->map(fn(GoodsReceipt $r) => [
-                'id' => $r->id,
-                'document_number' => $r->document_number,
-                'receipt_date' => $r->receipt_date,
-                'delivery_note_number' => $r->delivery_note_number,
-                'warehouse_name' => $r->warehouse?->name,
-                'items_subtotal' => $r->items_subtotal,
-                'discount_amount' => $r->discount_amount,
-                'tax_amount' => $r->tax_amount,
-                'grand_total' => $r->grand_total,
-            ]);
+            ->orderBy('id');
+
+        $term = $search !== null ? mb_strtolower(trim($search)) : '';
+        if ($term !== '') {
+            $like = '%'.$term.'%';
+            $query->where(function (Builder $nested) use ($like) {
+                $nested->whereRaw('LOWER(document_number) LIKE ?', [$like])
+                    ->orWhereRaw("LOWER(COALESCE(delivery_note_number, '')) LIKE ?", [$like]);
+            });
+        }
+
+        return $query;
+    }
+
+    /** @return list<string> */
+    private function invoiceableReceiptColumns(): array
+    {
+        return [
+            'id',
+            'document_number',
+            'receipt_date',
+            'delivery_note_number',
+            'warehouse_id',
+            'is_tax_inclusive',
+            'items_subtotal',
+            'discount_amount',
+            'tax_amount',
+            'grand_total',
+        ];
+    }
+
+    private function hydrateInvoiceableReceipts(int $merchantId, Collection $receipts): Collection
+    {
+        $receiptIds = $receipts->pluck('id')->all();
+        $itemsByReceipt = $receiptIds === []
+            ? collect()
+            : DB::table('goods_receipt_items as gri')
+                ->leftJoin('product_variants as pv', function ($join) use ($merchantId) {
+                    $join->on('pv.id', '=', 'gri.product_variant_id')
+                        ->where('pv.merchant_id', '=', $merchantId);
+                })
+                ->leftJoin('products as p', function ($join) use ($merchantId) {
+                    $join->on('p.id', '=', 'pv.product_id')
+                        ->where('p.merchant_id', '=', $merchantId);
+                })
+                ->leftJoin('units as u', 'u.id', '=', 'gri.unit_id')
+                ->where('gri.merchant_id', $merchantId)
+                ->whereIn('gri.goods_receipt_id', $receiptIds)
+                ->orderBy('gri.id')
+                ->get([
+                    'gri.id',
+                    'gri.goods_receipt_id',
+                    'p.name as product_name',
+                    'pv.name as variant_name',
+                    'u.name as unit_name',
+                    'gri.unit_quantity',
+                    'gri.unit_price',
+                    'gri.tax_rate',
+                    'gri.tax_amount',
+                    'gri.discount_amount',
+                    'gri.allocated_discount_amount',
+                    'gri.subtotal',
+                    'gri.line_total',
+                ])
+                ->groupBy('goods_receipt_id');
+
+        return $receipts->map(fn (GoodsReceipt $r) => [
+            'id' => $r->id,
+            'document_number' => $r->document_number,
+            'receipt_date' => $r->receipt_date,
+            'delivery_note_number' => $r->delivery_note_number,
+            'warehouse_name' => $r->warehouse?->name,
+            'is_tax_inclusive' => (bool) $r->is_tax_inclusive,
+            'items_subtotal' => $r->items_subtotal,
+            'discount_amount' => $r->discount_amount,
+            'tax_amount' => $r->tax_amount,
+            'grand_total' => $r->grand_total,
+            'items' => ($itemsByReceipt->get($r->id) ?? collect())->map(fn ($it) => [
+                'id' => (int) $it->id,
+                'product_name' => $it->product_name,
+                'variant_name' => $it->variant_name,
+                'unit_name' => $it->unit_name,
+                'unit_quantity' => $it->unit_quantity,
+                'unit_price' => $it->unit_price,
+                'tax_rate' => $it->tax_rate,
+                'tax_amount' => $it->tax_amount,
+                'discount_amount' => $it->discount_amount,
+                'allocated_discount_amount' => $it->allocated_discount_amount,
+                'subtotal' => $it->subtotal,
+                'line_total' => $it->line_total,
+            ])->values()->all(),
+        ]);
     }
 
     // -------------------------------------------------------
@@ -380,7 +491,7 @@ class PurchaseInvoiceService
     // -------------------------------------------------------
 
     /**
-     * @param list<int> $goodsReceiptIds
+     * @param  list<int>  $goodsReceiptIds
      */
     public function create(array $data, array $goodsReceiptIds = []): PurchaseInvoice
     {
@@ -405,7 +516,7 @@ class PurchaseInvoiceService
                 ->whereIn('id', $ids)
                 ->orderBy('id')
                 ->lockForUpdate()
-                ->with('items')
+                ->with('items.purchaseOrderItem')
                 ->get();
 
             if ($receipts->count() !== count($ids)) {
@@ -417,6 +528,21 @@ class PurchaseInvoiceService
             $overridesByGrItemId = [];
             foreach ($data['item_price_overrides'] ?? [] as $override) {
                 $overridesByGrItemId[(int) $override['goods_receipt_item_id']] = Numeric::string($override['unit_price']);
+            }
+
+            if ($overridesByGrItemId !== []) {
+                $validReceiptItemIds = $receipts
+                    ->flatMap(fn (GoodsReceipt $r) => $r->items->pluck('id'))
+                    ->map(fn ($id) => (int) $id)
+                    ->flip();
+
+                foreach (array_keys($overridesByGrItemId) as $overrideItemId) {
+                    if (! $validReceiptItemIds->has($overrideItemId)) {
+                        throw new PurchaseRuleException(
+                            'Ada item penyesuaian harga yang tidak termasuk dalam penerimaan barang yang dipilih.'
+                        );
+                    }
+                }
             }
 
             $tolerancePercent = $this->settings->get()->priceVarianceTolerancePercent;
@@ -437,6 +563,19 @@ class PurchaseInvoiceService
                     $grLineTotal = bcadd((string) $item->line_total, '0', 4);
                     $allocDisc = bcadd((string) $item->allocated_discount_amount, '0', 4);
                     $itemDisc = bcadd((string) $item->discount_amount, '0', 4);
+
+                    // True 3-Way Matching: bandingkan harga/subtotal tagihan terhadap PO (jika GR merujuk PO),
+                    // atau terhadap GR bila pembelian langsung tanpa PO.
+                    $baselineSubtotal = $grSubtotal;
+                    if ($item->purchase_order_item_id !== null && $item->purchaseOrderItem !== null) {
+                        $poItem = $item->purchaseOrderItem;
+                        $poBaseQty = (string) $poItem->base_quantity;
+                        if (bccomp($poBaseQty, '0', 4) > 0) {
+                            $baselineSubtotal = $this->roundHalfUp(
+                                bcmul(bcdiv((string) $poItem->subtotal, $poBaseQty, 10), (string) $item->base_quantity, 10)
+                            );
+                        }
+                    }
 
                     if (isset($overridesByGrItemId[$item->id]) && bccomp($overridesByGrItemId[$item->id], $grUnitPrice, 4) !== 0) {
                         $invoicedPrice = bcadd($overridesByGrItemId[$item->id], '0', 4);
@@ -462,24 +601,23 @@ class PurchaseInvoiceService
                             $taxAmount = $this->roundHalfUp(bcdiv(bcmul($subtotal, (string) $item->tax_rate, 10), '100', 10));
                             $lineTotal = bcadd($subtotal, $taxAmount, 4);
                         }
-
-                        $variance = bcsub($subtotal, $grSubtotal, 4);
-                        if (bccomp($variance, '0', 4) !== 0) {
-                            $hasVariance = true;
-                            $absVar = bccomp($variance, '0', 4) < 0 ? bcmul($variance, '-1', 4) : $variance;
-                            $pct = bccomp($grSubtotal, '0', 4) > 0
-                                ? bcdiv(bcmul($absVar, '100', 10), $grSubtotal, 4)
-                                : '100.0000';
-                            if (bccomp($pct, $tolerancePercent, 4) > 0) {
-                                $exceededTolerance = true;
-                            }
-                        }
                     } else {
                         $invoicedPrice = $grUnitPrice;
                         $subtotal = $grSubtotal;
                         $taxAmount = $grTax;
                         $lineTotal = $grLineTotal;
-                        $variance = '0.0000';
+                    }
+
+                    $variance = bcsub($subtotal, $baselineSubtotal, 4);
+                    if (bccomp($variance, '0', 4) !== 0) {
+                        $hasVariance = true;
+                        $absVar = bccomp($variance, '0', 4) < 0 ? bcmul($variance, '-1', 4) : $variance;
+                        $pct = bccomp($baselineSubtotal, '0', 4) > 0
+                            ? bcdiv(bcmul($absVar, '100', 10), $baselineSubtotal, 4)
+                            : '100.0000';
+                        if (bccomp($pct, $tolerancePercent, 4) > 0) {
+                            $exceededTolerance = true;
+                        }
                     }
 
                     $rows[] = [
@@ -508,8 +646,10 @@ class PurchaseInvoiceService
 
             if ($overridesByGrItemId === []) {
                 $totals = PurchaseInvoiceTotals::fromReceipts($receipts, $roundingStr);
-                $totals['price_variance_total'] = '0.0000';
-                $totals['matching_status'] = 'matched';
+                $totals['price_variance_total'] = $varianceTotal;
+                $totals['matching_status'] = ! $hasVariance
+                    ? 'matched'
+                    : ($exceededTolerance ? 'variance_exceeded' : 'variance_within_tolerance');
             } else {
                 $roundingFormatted = bcadd($roundingStr, '0', 4);
                 $grandTotal = bcadd(bcadd(bcsub($itemsSubtotalSum, $discountSum, 4), $taxSum, 4), $roundingFormatted, 4);
@@ -536,7 +676,7 @@ class PurchaseInvoiceService
                 $data['due_date'] = $this->defaultDueDate($data);
             }
 
-            $invoice = new PurchaseInvoice();
+            $invoice = new PurchaseInvoice;
             $invoice->fill(array_merge(
                 Arr::only($data, self::HEADER_FIELDS),
                 $totals,
@@ -605,22 +745,35 @@ class PurchaseInvoiceService
                 );
             }
 
-            // Rekalkulasi PPh secara akurat: jangan warisi withholding_tax_amount lama jika type/rate diubah.
-            $whtInput = $data;
+            // Rekalkulasi PPh secara akurat: jangan warisi withholding_tax_amount lama jika type/rate diubah,
+            // tetapi warisi withholding_tax_type lama jika tidak dikirim dalam payload update parsial.
+            $whtInput = array_merge([
+                'withholding_tax_type' => $invoice->withholding_tax_type,
+            ], $data);
             $typeCleared = array_key_exists('withholding_tax_type', $data)
                 && ($data['withholding_tax_type'] === null || $data['withholding_tax_type'] === '');
             if ($typeCleared) {
+                $whtInput['withholding_tax_type'] = null;
                 $whtInput['withholding_tax_rate'] = '0';
                 $whtInput['withholding_tax_amount'] = '0';
             } elseif (array_key_exists('withholding_tax_rate', $data) && ! array_key_exists('withholding_tax_amount', $data)) {
                 $whtInput['withholding_tax_amount'] = null;
             } else {
                 $whtInput = array_merge([
+                    'withholding_tax_type' => $invoice->withholding_tax_type,
                     'withholding_tax_rate' => $invoice->withholding_tax_rate,
                     'withholding_tax_amount' => $invoice->withholding_tax_amount,
                 ], $data);
             }
             $totals = $this->applyWithholdingTax($totals, $whtInput);
+
+            // Jika due_date dikosongkan saat update, hitung ulang otomatis dari tempo pembayaran supplier.
+            if (array_key_exists('due_date', $data) && empty($data['due_date'])) {
+                $data['due_date'] = $this->defaultDueDate([
+                    'supplier_id' => $invoice->supplier_id,
+                    'invoice_date' => $data['invoice_date'] ?? $invoice->invoice_date?->toDateString(),
+                ]);
+            }
 
             // supplier_id & invoice_type tidak boleh berubah pada draft faktur eksisting.
             $invoice->fill(array_merge(Arr::except(Arr::only($data, self::HEADER_FIELDS), ['supplier_id', 'invoice_type']), $totals));
@@ -639,6 +792,7 @@ class PurchaseInvoiceService
                 throw new PurchaseRuleException('Hanya draft yang dapat dihapus. Faktur yang sudah diposting dibatalkan (void).');
             }
 
+            $invoice->goodsReceipts()->orderBy('id')->lockForUpdate()->get();
             $this->releaseReceipts($invoice); // GR boleh difakturkan ulang
             $invoice->delete();               // soft delete
         });
@@ -657,7 +811,7 @@ class PurchaseInvoiceService
             // kunci GR lebih dulu (orderBy id) agar konsisten dengan PurchaseReturnService::loadReceiptForReturn().
             $isExpense = ($invoice->invoice_type ?? 'goods') === 'expense';
             $receipts = $isExpense ? collect() : $invoice->goodsReceipts()->orderBy('id')->lockForUpdate()->get();
-            if (! $isExpense && ($receipts->isEmpty() || $receipts->contains(fn(GoodsReceipt $r) => $r->status !== DocumentStatus::Posted))) {
+            if (! $isExpense && ($receipts->isEmpty() || $receipts->contains(fn (GoodsReceipt $r) => $r->status !== DocumentStatus::Posted))) {
                 throw new PurchaseRuleException('Faktur hanya boleh menagih penerimaan yang sudah diposting.');
             }
             if ($isExpense && ! $invoice->items()->exists()) {
@@ -683,42 +837,50 @@ class PurchaseInvoiceService
 
             // Otomatis terapkan retur pembelian yang sudah posted untuk GR terkait (jika ada)
             $receiptIds = $receipts->pluck('id');
-            $pendingReturns = PurchaseReturn::query()
-                ->whereIn('goods_receipt_id', $receiptIds)
-                ->where('status', DocumentStatus::Posted)
-                ->where('settlement_method', SettlementMethod::InvoiceDeduction)
-                ->whereNull('purchase_payment_id')
-                ->lockForUpdate()
-                ->get();
+            $pendingReturns = $receiptIds->isEmpty()
+                ? collect()
+                : PurchaseReturn::query()
+                    ->whereIn('goods_receipt_id', $receiptIds)
+                    ->where('status', DocumentStatus::Posted)
+                    ->where('settlement_method', SettlementMethod::InvoiceDeduction)
+                    ->whereNull('purchase_payment_id')
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+
+            $remainingBalance = bcsub((string) $invoice->grand_total, (string) $invoice->paid_amount, 4);
 
             foreach ($pendingReturns as $return) {
                 $return->purchase_invoice_id = $invoice->id;
-                $balance = (string) $invoice->fresh()->balance_amount;
+                $returnTotal = bcadd((string) $return->grand_total, '0', 4);
 
-                if (bccomp($balance, '0', 4) > 0) {
-                    $deductAmount = bccomp((string) $return->grand_total, $balance, 4) > 0
-                        ? $balance
-                        : (string) $return->grand_total;
-
-                    if (bccomp($deductAmount, '0', 4) > 0) {
-                        $payment = $this->payments->create(
-                            [
-                                'supplier_id' => $return->supplier_id,
-                                'payment_date' => $return->return_date?->toDateString() ?? today()->toDateString(),
-                                'payment_method' => PaymentMethod::DebitNote->value,
-                                'reference_number' => $return->document_number,
-                                'notes' => "Pemotongan faktur dari Retur Pembelian {$return->document_number}",
-                            ],
-                            [
-                                [
-                                    'purchase_invoice_id' => $invoice->id,
-                                    'amount' => $deductAmount,
-                                ],
-                            ],
-                            allowSystemDebitNote: true,
+                if (bccomp($returnTotal, '0', 4) > 0) {
+                    if (bccomp($returnTotal, $remainingBalance, 4) > 0) {
+                        $balanceDisplay = number_format((float) $remainingBalance, 0, ',', '.');
+                        $returnDisplay = number_format((float) $returnTotal, 0, ',', '.');
+                        throw new PurchaseRuleException(
+                            "Total retur pembelian {$return->document_number} (Rp {$returnDisplay}) melebihi sisa nilai faktur {$invoice->document_number} (Rp {$balanceDisplay}). Periksa harga faktur atau ubah metode penyelesaian retur terlebih dahulu."
                         );
-                        $return->purchase_payment_id = $payment->id;
                     }
+
+                    $payment = $this->payments->create(
+                        [
+                            'supplier_id' => $return->supplier_id,
+                            'payment_date' => $return->return_date?->toDateString() ?? today()->toDateString(),
+                            'payment_method' => PaymentMethod::DebitNote->value,
+                            'reference_number' => $return->document_number,
+                            'notes' => "Pemotongan faktur dari Retur Pembelian {$return->document_number}",
+                        ],
+                        [
+                            [
+                                'purchase_invoice_id' => $invoice->id,
+                                'amount' => $returnTotal,
+                            ],
+                        ],
+                        allowSystemDebitNote: true,
+                    );
+                    $return->purchase_payment_id = $payment->id;
+                    $remainingBalance = bcsub($remainingBalance, $returnTotal, 4);
                 }
                 $return->save();
             }
@@ -743,6 +905,7 @@ class PurchaseInvoiceService
                 throw new PurchaseRuleException('Faktur sudah memiliki pembayaran. Batalkan pembayarannya terlebih dahulu.');
             }
 
+            $invoice->goodsReceipts()->orderBy('id')->lockForUpdate()->get();
             $this->releaseReceipts($invoice);
 
             $invoice->forceFill([
@@ -760,10 +923,15 @@ class PurchaseInvoiceService
     // Private helpers
     // -------------------------------------------------------
 
-    /** Lepas kaitan GR -> faktur agar penerimaan dapat difakturkan lagi (atau di-void). */
+    /** Lepas kaitan GR & retur belum teralokasi -> faktur agar penerimaan dapat difakturkan lagi (atau di-void). */
     private function releaseReceipts(PurchaseInvoice $invoice): void
     {
         $invoice->goodsReceipts()->update(['purchase_invoice_id' => null]);
+
+        PurchaseReturn::query()
+            ->where('purchase_invoice_id', $invoice->id)
+            ->whereNull('purchase_payment_id')
+            ->update(['purchase_invoice_id' => null]);
     }
 
     /** Tanggal faktur + tempo pembayaran supplier; null bila supplier tidak punya tempo. */
@@ -839,6 +1007,14 @@ class PurchaseInvoiceService
      */
     private function applyWithholdingTax(array $totals, array $data): array
     {
+        $hasType = isset($data['withholding_tax_type']) && trim((string) $data['withholding_tax_type']) !== '';
+        if (! $hasType) {
+            $totals['withholding_tax_rate'] = '0.00';
+            $totals['withholding_tax_amount'] = '0.0000';
+
+            return $totals;
+        }
+
         $dpp = bcsub((string) $totals['items_subtotal'], (string) $totals['discount_amount'], 4);
         $rate = Numeric::string($data['withholding_tax_rate'] ?? null);
 
@@ -872,9 +1048,20 @@ class PurchaseInvoiceService
      */
     private function createExpenseInvoice(array $data): PurchaseInvoice
     {
-        $this->requireMerchant();
+        $merchantId = $this->requireMerchant();
 
-        return DB::transaction(function () use ($data) {
+        return DB::transaction(function () use ($merchantId, $data) {
+            $supplierActive = DB::table('suppliers')
+                ->where('merchant_id', $merchantId)
+                ->where('id', (int) ($data['supplier_id'] ?? 0))
+                ->where('is_active', true)
+                ->whereNull('deleted_at')
+                ->exists();
+
+            if (! $supplierActive) {
+                throw new PurchaseRuleException('Supplier tidak ditemukan atau tidak aktif.');
+            }
+
             $expenseItems = array_values($data['expense_items'] ?? []);
             if ($expenseItems === []) {
                 throw new PurchaseRuleException('Tambahkan minimal satu rincian biaya/jasa untuk faktur non-stok.');
@@ -936,7 +1123,7 @@ class PurchaseInvoiceService
                 $data['due_date'] = $this->defaultDueDate($data);
             }
 
-            $invoice = new PurchaseInvoice();
+            $invoice = new PurchaseInvoice;
             $invoice->fill(array_merge(
                 Arr::only($data, self::HEADER_FIELDS),
                 $totals,

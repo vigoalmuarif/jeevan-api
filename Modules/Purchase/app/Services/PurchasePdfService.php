@@ -1,11 +1,15 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Purchase\Services;
 
 use Barryvdh\DomPDF\Facade\Pdf;
 use Barryvdh\DomPDF\PDF as DomPdf;
 use Illuminate\Http\Response;
+use Illuminate\Support\Collection;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Purchase\Support\Numeric;
 
 class PurchasePdfService
 {
@@ -16,6 +20,34 @@ class PurchasePdfService
         private readonly PurchaseReturnService $returns,
         private readonly PurchasePaymentService $payments,
     ) {}
+
+    public function purchaseRequest(object $request, Collection|array $approvalSteps = []): array
+    {
+        $estimatedTotal = '0.00';
+        foreach ($request->items as $item) {
+            if ($item->estimated_unit_price === null) {
+                continue;
+            }
+            $lineAmount = bcmul(
+                Numeric::string($item->unit_quantity, '0'),
+                Numeric::string($item->estimated_unit_price, '0'),
+                6,
+            );
+            $estimatedTotal = bcadd($estimatedTotal, $lineAmount, 6);
+        }
+
+        $pdf = $this->render('purchase::pdf.purchase-request', [
+            'documentTitle' => 'PERMINTAAN PEMBELIAN (PR)',
+            'documentNumber' => $request->document_number,
+            'status' => $request->status->value,
+            'statusLabel' => $request->status->label(),
+            'purchaseRequest' => $request,
+            'estimatedTotal' => Numeric::roundHalfUp($estimatedTotal, 2),
+            'approvalSteps' => $approvalSteps instanceof Collection ? $approvalSteps->all() : $approvalSteps,
+        ]);
+
+        return [$pdf, $this->filename('PR', $request->document_number)];
+    }
 
     public function purchaseOrder(int $id): array
     {

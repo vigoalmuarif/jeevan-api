@@ -1,22 +1,30 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Product\Http\Requests;
 
-use Illuminate\Validation\Validator;
 use Illuminate\Validation\Rule;
+use Illuminate\Validation\Validator;
 use Modules\Core\Abstracts\BaseFormRequest;
+use Modules\Product\Http\Requests\Concerns\HasProductValidationMessages;
 
 class StoreVariantRequest extends BaseFormRequest
 {
+    use HasProductValidationMessages;
+
     protected string $permissionPrefix = 'product';
 
     public function rules(): array
     {
         $merchantId = $this->merchantId();
-        $unitExists = fn ($query) => $query->whereNull('merchant_id')->orWhere('merchant_id', $merchantId);
+        $unitExists = fn ($query) => $query
+            ->where('is_active', true)
+            ->whereNull('deleted_at')
+            ->where(fn ($q) => $q->whereNull('merchant_id')->orWhere('merchant_id', $merchantId));
 
         return [
-            'sku' => ['required', 'string', 'max:255', Rule::unique('product_variants', 'sku')->where('merchant_id', $merchantId)],
+            'sku' => ['required', 'string', 'max:255', Rule::unique('product_variants', 'sku')->where('merchant_id', $merchantId)->whereNull('deleted_at')],
             'name' => ['nullable', 'string', 'max:255'],
             'base_unit_id' => ['required', 'integer', Rule::exists('units', 'id')->where($unitExists)],
             'barcode' => ['nullable', 'string', 'max:255', Rule::unique('product_variant_units', 'barcode')->where('merchant_id', $merchantId)->whereNull('deleted_at')],

@@ -8,7 +8,10 @@ use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Models\CashBankAccount;
+use Modules\Core\Models\PaymentMethod as MasterPaymentMethod;
 use Modules\Core\Support\DataTableConfig;
 use Modules\Core\Support\ServerSideTable;
 use Modules\Purchase\Enums\DocumentStatus;
@@ -44,8 +47,7 @@ class PurchasePaymentService
     public function __construct(
         private readonly PurchaseDocumentNumberService $numbers,
         private readonly SupplierCreditService $supplierCredits,
-    ) {
-    }
+    ) {}
 
     // -------------------------------------------------------
     // Baca
@@ -81,22 +83,29 @@ class PurchasePaymentService
             ->whereColumn('count_alloc.purchase_payment_id', 'purchase_payments.id')
             ->where('count_alloc.merchant_id', $merchantId);
 
+        $selectColumns = [
+            'purchase_payments.id',
+            'purchase_payments.document_number',
+            'purchase_payments.supplier_id',
+            'suppliers.name as supplier_name',
+            'purchase_payments.payment_date',
+            'purchase_payments.payment_method',
+            'purchase_payments.amount',
+            'purchase_payments.reference_number',
+            'purchase_payments.status',
+            'purchase_payments.created_at',
+        ];
+        if (Schema::hasColumn('purchase_payments', 'payment_method_id')) {
+            $selectColumns[] = 'purchase_payments.payment_method_id';
+            $selectColumns[] = 'purchase_payments.cash_bank_account_id';
+            $selectColumns[] = 'purchase_payments.payment_method_name';
+        }
+
         $query = PurchasePayment::query()
             ->join('suppliers', 'suppliers.id', '=', 'purchase_payments.supplier_id')
             ->where('purchase_payments.merchant_id', $merchantId)
             ->where('suppliers.merchant_id', $merchantId)
-            ->select([
-                'purchase_payments.id',
-                'purchase_payments.document_number',
-                'purchase_payments.supplier_id',
-                'suppliers.name as supplier_name',
-                'purchase_payments.payment_date',
-                'purchase_payments.payment_method',
-                'purchase_payments.amount',
-                'purchase_payments.reference_number',
-                'purchase_payments.status',
-                'purchase_payments.created_at',
-            ])
+            ->select($selectColumns)
             ->selectSub($invoicesCount, 'invoices_count');
 
         return ServerSideTable::paginate($query, $config, $request);
@@ -139,6 +148,9 @@ class PurchasePaymentService
             'supplier_name' => $supplier?->name,
             'payment_date' => $payment->payment_date,
             'payment_method' => $payment->payment_method,
+            'payment_method_id' => $payment->payment_method_id ?? null,
+            'cash_bank_account_id' => $payment->cash_bank_account_id ?? null,
+            'payment_method_name' => $payment->payment_method_name ?? $payment->payment_method?->label(),
             'amount' => $payment->amount,
             'reference_number' => $payment->reference_number,
             'notes' => $payment->notes,
@@ -190,12 +202,44 @@ class PurchasePaymentService
     // -------------------------------------------------------
 
     /**
-     * @param list<array{purchase_invoice_id:int|string, amount:int|float|string}> $allocations
-     * @param bool $allowSystemDebitNote true hanya jika dipanggil internal oleh PurchaseReturnService / PurchaseInvoiceService
+     * @param  list<array{purchase_invoice_id:int|string, amount:int|float|string}>  $allocations
+     * @param  bool  $allowSystemDebitNote  true hanya jika dipanggil internal oleh PurchaseReturnService / PurchaseInvoiceService
      */
     public function create(array $data, array $allocations, bool $allowSystemDebitNote = false): PurchasePayment
     {
         $merchantId = $this->requireMerchant();
+
+        $masterMethod = null;
+        $hasMasterCols = Schema::hasColumn('purchase_payments', 'payment_method_id');
+
+        if (! empty($data['payment_method_id']) && Schema::hasTable('payment_methods')) {
+            $masterMethod = MasterPaymentMethod::query()
+                ->where('merchant_id', $merchantId)
+                ->where('is_active', true)
+                ->whereIn('scope', ['purchase', 'both'])
+                ->find((int) $data['payment_method_id']);
+
+            if (! $masterMethod) {
+                throw new PurchaseRuleException('Metode pembayaran tidak ditemukan atau tidak aktif untuk pembelian.');
+            }
+
+            $data['payment_method'] = $masterMethod->toPurchasePaymentMethod();
+        }
+
+        $cashBankAccountId = null;
+        if (! empty($data['cash_bank_account_id']) && Schema::hasTable('cash_bank_accounts')) {
+            $account = CashBankAccount::query()
+                ->where('merchant_id', $merchantId)
+                ->where('is_active', true)
+                ->find((int) $data['cash_bank_account_id']);
+
+            if (! $account) {
+                throw new PurchaseRuleException('Akun kas/bank tidak ditemukan atau tidak aktif.');
+            }
+            $cashBankAccountId = (int) $account->id;
+        } elseif ($masterMethod?->cash_bank_account_id !== null) {
+            $cashBankAccountId = (int) $masterMethod->cash_bank_account_id;
+        }
 
         $rawMethod = $data['payment_method'] ?? null;
         $methodValue = $rawMethod instanceof PaymentMethod ? $rawMethod->value : (string) $rawMethod;
@@ -205,7 +249,7 @@ class PurchasePaymentService
             );
         }
 
-        return DB::transaction(function () use ($merchantId, $data, $allocations) {
+        return DB::transaction(function () use ($merchantId, $data, $allocations, $masterMethod, $cashBankAccountId, $hasMasterCols) {
             $amounts = $this->normalizeAllocations($allocations);
 
             // Faktur dikunci berurutan id: dua pembayaran yang menyentuh faktur yang sama
@@ -251,9 +295,23 @@ class PurchasePaymentService
                 throw new PurchaseRuleException('Total pembayaran tidak sama dengan jumlah alokasi ke faktur.');
             }
 
-            $payment = new PurchasePayment();
+            $extraMasterFields = [];
+            if ($hasMasterCols) {
+                $enumObj = $data['payment_method'] instanceof PaymentMethod
+                    ? $data['payment_method']
+                    : PaymentMethod::tryFrom((string) $data['payment_method']);
+
+                $extraMasterFields = [
+                    'payment_method_id' => $masterMethod ? (int) $masterMethod->id : null,
+                    'cash_bank_account_id' => $cashBankAccountId,
+                    'payment_method_name' => $masterMethod ? (string) $masterMethod->name : $enumObj?->label(),
+                ];
+            }
+
+            $payment = new PurchasePayment;
             $payment->fill(array_merge(
                 Arr::only($data, self::HEADER_FIELDS),
+                $extraMasterFields,
                 ['amount' => $total, 'document_number' => $this->numbers->generate('purchase_payment')],
             ));
             $payment->save();
@@ -267,7 +325,7 @@ class PurchasePaymentService
             if ($payment->payment_method === PaymentMethod::SupplierCredit) {
                 $this->supplierCredits->recordMutation(
                     supplierId: $supplierId,
-                    amount: '-' . $total,
+                    amount: '-'.$total,
                     mutationType: 'payment_usage',
                     referenceType: 'purchase_payment',
                     referenceId: (int) $payment->id,
@@ -286,7 +344,7 @@ class PurchasePaymentService
      * Void pembayaran: nominal dikembalikan ke sisa hutang faktur terkait, dan status bayarnya
      * dihitung ulang. Pembayaran yang di-void tetap tersimpan untuk audit.
      *
-     * @param bool $allowSystemDebitNote true hanya jika dipanggil internal oleh PurchaseReturnService::void()
+     * @param  bool  $allowSystemDebitNote  true hanya jika dipanggil internal oleh PurchaseReturnService::void()
      */
     public function void(int|PurchasePayment $payment, string $reason, bool $allowSystemDebitNote = false): PurchasePayment
     {
@@ -385,7 +443,7 @@ class PurchasePaymentService
     /**
      * Validasi dan gabungkan alokasi menjadi [id faktur => nominal], terurut menurut id.
      *
-     * @param  list<array<string,mixed>> $allocations
+     * @param  list<array<string,mixed>>  $allocations
      * @return array<int,string>
      */
     private function normalizeAllocations(array $allocations): array

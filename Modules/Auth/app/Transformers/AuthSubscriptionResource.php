@@ -12,19 +12,20 @@ class AuthSubscriptionResource extends JsonResource
      */
     public function toArray(Request $request): array
     {
+        $sub = $this->relationLoaded('activeSubscription') ? $this->activeSubscription : null;
+
         return [
-            'name' => $this->whenLoaded('activeSubscription',
-                fn() => $this->activeSubscription->plan->name
-            ),
-            'status' => $this->whenLoaded('activeSubscription', 
-                fn() => $this->activeSubscription->status
-            ),
-            'current_period_start' => $this->whenLoaded('activeSubscription', 
-                fn() => $this->activeSubscription->current_period_start
-            ),
-            'current_period_end' => $this->whenLoaded('activeSubscription', 
-                fn() => $this->activeSubscription->current_period_end
-            ),
+            'name' => $sub?->plan?->name,
+            'plan_code' => $sub?->plan?->code,
+            'status' => $sub?->status,
+            'access_mode' => $sub?->accessMode() ?? 'full',
+            'is_trial' => $sub?->isTrial() ?? false,
+            'is_in_grace_period' => $sub?->isInGracePeriod() ?? false,
+            'is_read_only' => $sub?->isReadOnly() ?? false,
+            'days_remaining' => $sub?->daysRemaining(),
+            'current_period_start' => $sub?->current_period_start?->toIso8601String(),
+            'current_period_end' => $sub?->current_period_end?->toIso8601String(),
+            'grace_period_ends_at' => $sub?->gracePeriodEndsAt()?->toIso8601String(),
         ];
     }
 }

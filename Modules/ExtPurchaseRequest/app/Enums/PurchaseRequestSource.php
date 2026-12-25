@@ -9,12 +9,14 @@ enum PurchaseRequestSource: string
 {
     case Manual = 'manual';
     case LowStock = 'low_stock';
+    case StockRequest = 'stock_request';
 
     public function label(): string
     {
         return match ($this) {
             self::Manual => 'Manual',
             self::LowStock => 'Stok Minimum',
+            self::StockRequest => 'Permintaan Stok',
         };
     }
 }

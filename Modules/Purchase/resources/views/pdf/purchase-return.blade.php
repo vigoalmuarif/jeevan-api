@@ -27,6 +27,12 @@
                         <td class="meta-label">Rujukan GR</td>
                         <td class="meta-val">: {{ $returnDoc->goodsReceipt?->document_number ?? '-' }}</td>
                     </tr>
+                    @if($returnDoc->purchaseInvoice?->document_number)
+                        <tr>
+                            <td class="meta-label">Faktur Dipotong</td>
+                            <td class="meta-val">: {{ $returnDoc->purchaseInvoice->document_number }}</td>
+                        </tr>
+                    @endif
                     <tr>
                         <td class="meta-label">Penyelesaian</td>
                         <td class="meta-val">: {{ $returnDoc->settlement_method?->label() ?? '-' }}</td>
@@ -39,6 +45,30 @@
             </td>
         </tr>
     </table>
+
+    @if(($returnDoc->settlement_method?->value ?? $returnDoc->settlement_method) === 'cash_refund')
+        <table class="info-grid" style="margin-top: -6px;">
+            <tr>
+                <td colspan="2">
+                    <div class="info-heading">Detail Pengembalian Dana (Cash Refund)</div>
+                    <table class="meta-table">
+                        <tr>
+                            <td class="meta-label">Metode Refund</td>
+                            <td class="meta-val">: {{ strtoupper((string) ($returnDoc->refund_method ?: 'cash')) }}</td>
+                            <td class="meta-label">Tanggal Terima</td>
+                            <td class="meta-val">: {{ $returnDoc->refund_received_at?->format('d/m/Y') ?? '-' }}</td>
+                        </tr>
+                        <tr>
+                            <td class="meta-label">Akun Kas / Bank</td>
+                            <td class="meta-val">: {{ $returnDoc->refund_account_name ?: '-' }}</td>
+                            <td class="meta-label">No. Referensi</td>
+                            <td class="meta-val">: {{ $returnDoc->refund_reference_number ?: '-' }}</td>
+                        </tr>
+                    </table>
+                </td>
+            </tr>
+        </table>
+    @endif
 
     <table class="items">
         <thead>

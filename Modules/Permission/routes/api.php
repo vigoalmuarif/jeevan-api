@@ -5,7 +5,7 @@ use Modules\Permission\Http\Controllers\MenuController;
 use Modules\Permission\Http\Controllers\PermissionController;
 use Modules\Permission\Http\Controllers\RoleController;
 
-Route::prefix('menus')->group(function (){
+Route::prefix('menus')->group(function () {
     Route::get('', [MenuController::class, 'index'])->name('menu');
 });
 
@@ -13,38 +13,37 @@ Route::middleware([
     'resolve.merchant',
     'merchant.active',
     'auth:merchant',
-    'resolve.branch',
-])->prefix('api')->group(function () {
-
+])->group(function () {
     // Role
-    Route::middleware('can:role.view')->group(function () {
-        Route::get('roles',       [RoleController::class, 'index']);
-        Route::get('roles/{role}',[RoleController::class, 'show']);
+    Route::prefix('roles')->group(function () {
+        Route::get('/', [RoleController::class, 'index'])
+            ->middleware('role_or_permission:owner|core.role.view');
+
+        Route::get('/{role}', [RoleController::class, 'show'])
+            ->whereNumber('role')
+            ->middleware('role_or_permission:owner|core.role.view');
+
+        Route::post('/', [RoleController::class, 'store'])
+            ->middleware('role_or_permission:owner|core.role.create');
+
+        Route::put('/{role}', [RoleController::class, 'update'])
+            ->whereNumber('role')
+            ->middleware('role_or_permission:owner|core.role.update');
+
+        Route::patch('/{role}', [RoleController::class, 'update'])
+            ->whereNumber('role')
+            ->middleware('role_or_permission:owner|core.role.update');
+
+        Route::post('/{role}/duplicate', [RoleController::class, 'duplicate'])
+            ->whereNumber('role')
+            ->middleware('role_or_permission:owner|core.role.create');
+
+        Route::delete('/{role}', [RoleController::class, 'destroy'])
+            ->whereNumber('role')
+            ->middleware('role_or_permission:owner|core.role.delete');
     });
 
-    Route::post('roles',
-        [RoleController::class, 'store']
-    )->middleware('can:role.create');
-
-    Route::put('roles/{role}',
-        [RoleController::class, 'update']
-    )->middleware('can:role.update');
-
-    Route::delete('roles/{role}',
-        [RoleController::class, 'destroy']
-    )->middleware('can:role.delete');
-
-    // Permission
-    Route::get('permissions',
-        [PermissionController::class, 'index']
-    )->middleware('can:role.view');
-
-
-    Route::post('permissions',
-        [PermissionController::class, 'store']
-    )->middleware('can:role.create');
-
-    Route::delete('permissions/{permission}',
-        [PermissionController::class, 'destroy']
-    )->middleware('can:role.delete');
+    // Permission Catalog
+    Route::get('permissions', [PermissionController::class, 'index'])
+        ->middleware('role_or_permission:owner|core.role.view|core.role.create|core.role.update');
 });

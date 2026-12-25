@@ -2,24 +2,20 @@
 
 namespace Modules\Auth\Services;
 
-use Exception;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Auth\AuthenticationException;
-use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\Request;
 use Illuminate\Support\Collection as SupportCollection;
 use Illuminate\Support\Facades\Hash;
 use Modules\Auth\Transformers\AuthBranchResource;
 use Modules\Auth\Transformers\AuthMerchantResource;
-use Modules\Auth\Transformers\AuthModuleResource;
 use Modules\Auth\Transformers\AuthSubscriptionResource;
 use Modules\Auth\Transformers\AuthUserResource;
-use Modules\Operational\Models\Branch;
 use Modules\Core\Abstracts\BaseService;
 use Modules\Core\Traits\ApiResponse;
 use Modules\Merchant\Models\Merchant;
 use Modules\Merchant\Services\MerchantService;
-use Modules\Permission\Models\Menu;
+use Modules\Operational\Models\Branch;
 use Modules\Permission\Services\PermissionCatalogService;
 use Modules\User\Models\User;
 
@@ -42,7 +38,7 @@ class AuthService extends BaseService
             ->first();
 
         // Validasi kredensial
-        if (!$user || !Hash::check($request['password'], $user->password)) {
+        if (! $user || ! Hash::check($request['password'], $user->password)) {
             throw new AuthenticationException('Email atau password salah');
         }
 
@@ -57,7 +53,6 @@ class AuthService extends BaseService
 
         return $accessible;
     }
-
 
     public function logout(Request $request): void
     {
@@ -82,10 +77,9 @@ class AuthService extends BaseService
         $roles = null;
         $modules = null;
 
-
         // Cek status user
-        if (!$user->isActive()) {
-            throw new AuthorizationException("Whopps! Akun kamu udah gak aktif 😭");
+        if (! $user->isActive()) {
+            throw new AuthorizationException('Whopps! Akun kamu udah gak aktif 😭');
         }
 
         // ketika baru daftar gak punya merchant & branch, lewati flow ini
@@ -112,14 +106,13 @@ class AuthService extends BaseService
         );
     }
 
-
     public function getAccessibleMerchant(User $user)
     {
         $user = $user->load('merchant');
 
         // Cek status merchant
         if (in_array($user->merchant->status, ['inactive', 'suspended'])) {
-            throw new AuthorizationException("Whopps! Merchant udah gak atif 😭");
+            throw new AuthorizationException('Whopps! Merchant udah gak atif 😭');
         }
 
         $this->merchantService->resolveMerchantContext($user);
@@ -127,35 +120,60 @@ class AuthService extends BaseService
         return $user->merchant;
     }
 
-    private function getAccessibleBranches(User $user)
+    private function getAccessibleBranches(User $user): ?Branch
     {
-        $branch = $user->load('currentActiveBranch');
+        $user->load('currentActiveBranch');
 
         if ($user->is_all_branches) {
-
-            return Branch::where('is_main', true)
-                ->first();
-        } elseif ($user->current_active_branch) {
-
-            if (!$branch->current_active_branch->is_active) throw new AuthorizationException("Whopps! Cabang udah gak atif 😭");
-
-            return $branch->current_active_branch;
-        } elseif (!$branch->current_active_branch) {
-
-            $branch = $user->branches()
+            return Branch::where('merchant_id', $user->merchant_id)
                 ->where('is_active', true)
+                ->orderByDesc('is_main')
+                ->orderBy('id')
+                ->first();
+        }
+
+        if ($user->current_active_branch) {
+            $activeBranch = $user->currentActiveBranch;
+            if ($activeBranch && $activeBranch->is_active && (int) $activeBranch->merchant_id === (int) $user->merchant_id) {
+                return $activeBranch;
+            }
+        }
+
+        // Cari cabang aktif yang di-assign langsung ke user
+        $branch = $user->branches()
+            ->where('branches.merchant_id', $user->merchant_id)
+            ->where('branches.is_active', true)
+            ->first();
+
+        // Fallback untuk staf gudang yang hanya di-assign ke gudang (tanpa branch_ids langsung)
+        if (! $branch) {
+            $warehouse = $user->warehouses()
+                ->where('warehouses.merchant_id', $user->merchant_id)
+                ->where('warehouses.is_active', true)
+                ->with('branch')
                 ->first();
 
-            if (!$branch) throw new AuthorizationException("Whopps! Kamu gak punya akses ke cabang atau cabang udah gak atif 😭");
-
-            $user->current_active_branch = $branch->id;
-            $user->save();
-
-            return $branch;
-        } else {
-
-            throw new AuthorizationException("Whopps! Kamu gak punya akses ke cabang atau cabang udah gak atif 😭");
+            if ($warehouse) {
+                if ($warehouse->branch && $warehouse->branch->is_active) {
+                    $branch = $warehouse->branch;
+                } else {
+                    $branch = Branch::where('merchant_id', $user->merchant_id)
+                        ->where('is_active', true)
+                        ->orderByDesc('is_main')
+                        ->orderBy('id')
+                        ->first();
+                }
+            }
         }
+
+        if (! $branch) {
+            throw new AuthorizationException('Anda tidak memiliki akses ke cabang/gudang aktif mana pun.');
+        }
+
+        $user->current_active_branch = $branch->id;
+        $user->save();
+
+        return $branch;
     }
 
     public function getAccessibleRoles(User $user)
@@ -164,7 +182,7 @@ class AuthService extends BaseService
 
         // Cek status merchant
         if ($user->roles->count() === 0) {
-            throw new AuthorizationException("Whopps! Kamu gak punya role akses 😭");
+            throw new AuthorizationException('Whopps! Kamu gak punya role akses 😭');
         }
 
         return $user?->roles;
@@ -176,7 +194,7 @@ class AuthService extends BaseService
 
         // Cek status merchant
         if ($merchant->activeModules->count() === 0) {
-            throw new AuthorizationException("Whopps! Merchant gak punya modul aktif 😭");
+            throw new AuthorizationException('Whopps! Merchant gak punya modul aktif 😭');
         }
 
         return $merchant?->activeModules?->pluck('code')->values();
@@ -185,8 +203,6 @@ class AuthService extends BaseService
     public function getAccessibleMenus(Merchant $merchant)
     {
         $merchant = $merchant->load('activeModules');
-
-
 
         return $merchant->activeModules;
     }
@@ -207,7 +223,7 @@ class AuthService extends BaseService
             : $user?->getAllPermissions()?->pluck('name')->values();
 
         return [
-            'needs_setup_wizard' => !($merchant && $branch && $modules && $roles),
+            'needs_setup_wizard' => ! ($merchant && $branch && $modules && $roles),
             'user' => AuthUserResource::make($user),
             'merchant' => $merchant ? AuthMerchantResource::make($merchant) : null,
             'active_branch' => $branch ? AuthBranchResource::make($branch) : null,

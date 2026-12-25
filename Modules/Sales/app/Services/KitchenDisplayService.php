@@ -199,7 +199,10 @@ class KitchenDisplayService
 
         $relations = ['customer:id,name', 'items'];
         if (Schema::hasTable('sales_transaction_item_modifiers')) {
-            $relations = ['customer:id,name', 'items.modifiers'];
+            $relations[] = 'items.modifiers';
+        }
+        if (Schema::hasTable('sales_transaction_item_components')) {
+            $relations[] = 'items.components';
         }
         if (Schema::hasTable('dining_tables')) {
             $relations[] = 'diningTable:id,code,name';
@@ -218,16 +221,16 @@ class KitchenDisplayService
                 ->where('kitchen_tickets.merchant_id', $merchantId)
                 ->where('kitchen_tickets.sales_transaction_id', $transaction->id)
                 ->where('kitchen_tickets.status', '<>', 'voided')
-                ->get(['kitchen_ticket_items.product_id', 'kitchen_ticket_items.variant_name', 'kitchen_ticket_items.modifiers_snapshot', 'kitchen_ticket_items.notes', 'kitchen_ticket_items.quantity']);
+                ->get(['kitchen_ticket_items.product_id', 'kitchen_ticket_items.item_name', 'kitchen_ticket_items.variant_name', 'kitchen_ticket_items.modifiers_snapshot', 'kitchen_ticket_items.notes', 'kitchen_ticket_items.quantity']);
 
             foreach ($existingTicketItems as $row) {
                 $mods = is_string($row->modifiers_snapshot) ? (json_decode($row->modifiers_snapshot, true) ?? []) : [];
-                $fp = $this->itemFingerprint((int) $row->product_id, $row->variant_name, $mods, $row->notes);
+                $fp = $this->itemFingerprint((int) $row->product_id, $row->variant_name, $mods, $row->notes, $row->item_name);
                 $sentQtyByKey[$fp] = round(($sentQtyByKey[$fp] ?? 0.0) + (float) $row->quantity, 4);
             }
         }
 
-        // Hitung delta item yang perlu dikirim ke dapur
+        // Hitung delta item yang perlu dikirim ke dapur (pecah komponen paket/combo ke stasiun masing-masing)
         $deltaItems = [];
         foreach ($transaction->items as $item) {
             /** @var SalesTransactionItem $item */
@@ -243,7 +246,41 @@ class KitchenDisplayService
                 continue;
             }
 
-            $fp = $this->itemFingerprint((int) $item->product_id, $item->variant_name, $mods, $item->notes);
+            $courseNum = max(1, min(3, (int) ($item->course_number ?? 1)));
+            $components = $item->relationLoaded('components') ? $item->components : collect();
+
+            if ($components->isNotEmpty()) {
+                foreach ($components as $comp) {
+                    $compItemName = "{$comp->product_name} ({$item->product_name})";
+                    $fp = $this->itemFingerprint((int) $comp->product_id, $comp->variant_name, $mods, $item->notes, $compItemName);
+                    $alreadySent = (float) ($sentQtyByKey[$fp] ?? 0.0);
+                    $currentQty = (float) $comp->quantity;
+                    $deltaQty = round($currentQty - $alreadySent, 4);
+
+                    if ($alreadySent > 0) {
+                        $sentQtyByKey[$fp] = max(0.0, round($alreadySent - $currentQty, 4));
+                    }
+
+                    if ($deltaQty > 0) {
+                        $deltaItems[] = [
+                            'sales_transaction_item_id' => (int) $item->id,
+                            'product_id' => (int) $comp->product_id,
+                            'item_name' => $compItemName,
+                            'variant_name' => $comp->variant_name,
+                            'unit_name' => $comp->unit_name,
+                            'quantity' => $deltaQty,
+                            'modifiers_snapshot' => $mods,
+                            'notes' => $item->notes,
+                            'course_number' => $courseNum,
+                        ];
+                    }
+                }
+
+                continue;
+            }
+
+            $itemName = (string) $item->product_name;
+            $fp = $this->itemFingerprint((int) $item->product_id, $item->variant_name, $mods, $item->notes, $itemName);
             $alreadySent = (float) ($sentQtyByKey[$fp] ?? 0.0);
             $currentQty = (float) $item->quantity;
             $deltaQty = round($currentQty - $alreadySent, 4);
@@ -256,13 +293,13 @@ class KitchenDisplayService
                 $deltaItems[] = [
                     'sales_transaction_item_id' => (int) $item->id,
                     'product_id' => (int) $item->product_id,
-                    'item_name' => (string) $item->product_name,
+                    'item_name' => $itemName,
                     'variant_name' => $item->variant_name,
                     'unit_name' => $item->unit_name,
                     'quantity' => $deltaQty,
                     'modifiers_snapshot' => $mods,
                     'notes' => $item->notes,
-                    'course_number' => max(1, min(3, (int) ($item->course_number ?? 1))),
+                    'course_number' => $courseNum,
                 ];
             }
         }
@@ -369,13 +406,13 @@ class KitchenDisplayService
                     $existingByFp = [];
                     foreach ($existingItems as $exItem) {
                         $mods = is_array($exItem->modifiers_snapshot) ? $exItem->modifiers_snapshot : [];
-                        $fp = $this->itemFingerprint((int) $exItem->product_id, $exItem->variant_name, $mods, $exItem->notes);
+                        $fp = $this->itemFingerprint((int) $exItem->product_id, $exItem->variant_name, $mods, $exItem->notes, $exItem->item_name);
                         $existingByFp[$fp] = $exItem;
                     }
 
                     $rowsToInsert = [];
                     foreach ($items as $row) {
-                        $fp = $this->itemFingerprint((int) $row['product_id'], $row['variant_name'], $row['modifiers_snapshot'], $row['notes']);
+                        $fp = $this->itemFingerprint((int) $row['product_id'], $row['variant_name'], $row['modifiers_snapshot'], $row['notes'], $row['item_name']);
                         if (isset($existingByFp[$fp])) {
                             $target = $existingByFp[$fp];
                             $target->update([
@@ -853,7 +890,10 @@ class KitchenDisplayService
 
         $relations = ['items'];
         if (Schema::hasTable('sales_transaction_item_modifiers')) {
-            $relations = ['items.modifiers'];
+            $relations[] = 'items.modifiers';
+        }
+        if (Schema::hasTable('sales_transaction_item_components')) {
+            $relations[] = 'items.components';
         }
         $transaction->loadMissing($relations);
 
@@ -867,7 +907,17 @@ class KitchenDisplayService
                     'quantity' => (int) $m->quantity,
                 ])->values()->all()
                 : [];
-            $fp = $this->itemFingerprint((int) $item->product_id, $item->variant_name, $mods, $item->notes);
+            $components = $item->relationLoaded('components') ? $item->components : collect();
+            if ($components->isNotEmpty()) {
+                foreach ($components as $comp) {
+                    $compItemName = "{$comp->product_name} ({$item->product_name})";
+                    $fp = $this->itemFingerprint((int) $comp->product_id, $comp->variant_name, $mods, $item->notes, $compItemName);
+                    $desiredQtyByFp[$fp] = round(($desiredQtyByFp[$fp] ?? 0.0) + (float) $comp->quantity, 4);
+                }
+
+                continue;
+            }
+            $fp = $this->itemFingerprint((int) $item->product_id, $item->variant_name, $mods, $item->notes, (string) $item->product_name);
             $desiredQtyByFp[$fp] = round(($desiredQtyByFp[$fp] ?? 0.0) + (float) $item->quantity, 4);
         }
 
@@ -900,7 +950,7 @@ class KitchenDisplayService
         $totalSentByFp = [];
         foreach ($ticketItems as $row) {
             $mods = is_string($row->modifiers_snapshot) ? (json_decode($row->modifiers_snapshot, true) ?? []) : [];
-            $fp = $this->itemFingerprint((int) $row->product_id, $row->variant_name, $mods, $row->notes);
+            $fp = $this->itemFingerprint((int) $row->product_id, $row->variant_name, $mods, $row->notes, $row->item_name);
             $groupedSent[$fp][] = $row;
             $totalSentByFp[$fp] = round(($totalSentByFp[$fp] ?? 0.0) + (float) $row->quantity, 4);
         }
@@ -1010,6 +1060,7 @@ class KitchenDisplayService
             ->where('kitchen_ticket_items.status', '<>', 'voided')
             ->get([
                 'kitchen_ticket_items.product_id',
+                'kitchen_ticket_items.item_name',
                 'kitchen_ticket_items.variant_name',
                 'kitchen_ticket_items.modifiers_snapshot',
                 'kitchen_ticket_items.notes',
@@ -1019,7 +1070,7 @@ class KitchenDisplayService
         $sentByFp = [];
         foreach ($rows as $row) {
             $mods = is_string($row->modifiers_snapshot) ? (json_decode($row->modifiers_snapshot, true) ?? []) : [];
-            $fp = $this->itemFingerprint((int) $row->product_id, $row->variant_name, $mods, $row->notes);
+            $fp = $this->itemFingerprint((int) $row->product_id, $row->variant_name, $mods, $row->notes, $row->item_name);
             $sentByFp[$fp] = round(($sentByFp[$fp] ?? 0.0) + (float) $row->quantity, 4);
         }
 
@@ -1031,7 +1082,35 @@ class KitchenDisplayService
                     'quantity' => (int) $m->quantity,
                 ])->values()->all()
                 : [];
-            $fp = $this->itemFingerprint((int) $item->product_id, $item->variant_name, $mods, $item->notes);
+            $components = $item->relationLoaded('components') ? $item->components : collect();
+            if ($components->isNotEmpty() && (float) $item->quantity > 0) {
+                $minRatio = null;
+                foreach ($components as $comp) {
+                    $compItemName = "{$comp->product_name} ({$item->product_name})";
+                    $fp = $this->itemFingerprint((int) $comp->product_id, $comp->variant_name, $mods, $item->notes, $compItemName);
+                    $available = (float) ($sentByFp[$fp] ?? 0.0);
+                    $perBundle = (float) $comp->quantity / (float) $item->quantity;
+                    $sentPacks = $perBundle > 0 ? ($available / $perBundle) : 0.0;
+                    $minRatio = $minRatio === null ? $sentPacks : min($minRatio, $sentPacks);
+                }
+                $assigned = min((float) $item->quantity, max(0.0, (float) ($minRatio ?? 0.0)));
+                $item->setAttribute('sent_to_kitchen_qty', round($assigned, 4));
+                if ($assigned > 0) {
+                    foreach ($components as $comp) {
+                        $compItemName = "{$comp->product_name} ({$item->product_name})";
+                        $fp = $this->itemFingerprint((int) $comp->product_id, $comp->variant_name, $mods, $item->notes, $compItemName);
+                        $perBundle = (float) $comp->quantity / (float) $item->quantity;
+                        $consumed = round($assigned * $perBundle, 4);
+                        if (isset($sentByFp[$fp])) {
+                            $sentByFp[$fp] = max(0.0, round($sentByFp[$fp] - $consumed, 4));
+                        }
+                    }
+                }
+
+                continue;
+            }
+
+            $fp = $this->itemFingerprint((int) $item->product_id, $item->variant_name, $mods, $item->notes, (string) $item->product_name);
             $available = (float) ($sentByFp[$fp] ?? 0.0);
             $assigned = min((float) $item->quantity, $available);
             $item->setAttribute('sent_to_kitchen_qty', round($assigned, 4));
@@ -1209,7 +1288,7 @@ class KitchenDisplayService
     /**
      * @param  array<int, array<string, mixed>>  $modifiers
      */
-    private function itemFingerprint(int $productId, ?string $variantName, array $modifiers, ?string $notes): string
+    private function itemFingerprint(int $productId, ?string $variantName, array $modifiers, ?string $notes, ?string $itemName = null): string
     {
         $modParts = array_map(
             fn (array $m) => ($m['name'] ?? '').':'.($m['quantity'] ?? 1),
@@ -1219,6 +1298,7 @@ class KitchenDisplayService
 
         return implode('|', [
             $productId,
+            trim((string) $itemName),
             trim((string) $variantName),
             implode(',', $modParts),
             trim((string) $notes),

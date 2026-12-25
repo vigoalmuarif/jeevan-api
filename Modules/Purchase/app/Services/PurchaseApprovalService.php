@@ -205,8 +205,12 @@ class PurchaseApprovalService
      *
      * @return array{fully_approved: bool, step: PurchaseApprovalStep, next_step: ?PurchaseApprovalStep}
      */
-    public function approveCurrentStep(string $documentType, int $documentId, ?string $notes = null): array
-    {
+    public function approveCurrentStep(
+        string $documentType,
+        int $documentId,
+        ?string $notes = null,
+        bool $enforceDistinctApprover = false,
+    ): array {
         $steps = PurchaseApprovalStep::query()
             ->where('approvable_type', $documentType)
             ->where('approvable_id', $documentId)
@@ -223,6 +227,25 @@ class PurchaseApprovalService
         }
 
         $this->assertUserCanActOnStep($current);
+
+        if ($enforceDistinctApprover) {
+            $actorId = auth('merchant')->id();
+            if ($actorId !== null) {
+                $alreadyApprovedInCycle = PurchaseApprovalStep::query()
+                    ->where('approvable_type', $documentType)
+                    ->where('approvable_id', $documentId)
+                    ->where('cycle', $current->cycle)
+                    ->where('status', PurchaseApprovalStep::STATUS_APPROVED)
+                    ->where('acted_by', $actorId)
+                    ->exists();
+
+                if ($alreadyApprovedInCycle) {
+                    throw new PurchaseRuleException(
+                        "Pemisahan tugas: Anda sudah menyetujui tahap sebelumnya pada siklus persetujuan ini dan tidak dapat menyetujui Level {$current->level}."
+                    );
+                }
+            }
+        }
 
         $current->forceFill([
             'status' => PurchaseApprovalStep::STATUS_APPROVED,
@@ -327,6 +350,30 @@ class PurchaseApprovalService
         }
 
         return false;
+    }
+
+    /**
+     * Ambil langkah approval aktif (pending) secara batch untuk banyak dokumen sekaligus (bebas N+1).
+     *
+     * @param  list<int>  $documentIds
+     * @return Collection<int, PurchaseApprovalStep>
+     */
+    public function getPendingStepsForDocuments(string $documentType, array $documentIds): Collection
+    {
+        if ($documentIds === []) {
+            return collect();
+        }
+
+        return PurchaseApprovalStep::query()
+            ->with(['assignedUser:id,name'])
+            ->where('approvable_type', $documentType)
+            ->whereIn('approvable_id', $documentIds)
+            ->where('status', PurchaseApprovalStep::STATUS_PENDING)
+            ->orderBy('cycle')
+            ->orderBy('level')
+            ->orderBy('id')
+            ->get()
+            ->keyBy('approvable_id');
     }
 
     /**

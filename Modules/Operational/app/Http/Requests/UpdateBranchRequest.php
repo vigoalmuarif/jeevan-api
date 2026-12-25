@@ -13,7 +13,7 @@ class UpdateBranchRequest extends FormRequest
         return true;
     }
 
-      public function rules(): array
+    public function rules(): array
     {
         return [
             'name' => [
@@ -51,7 +51,7 @@ class UpdateBranchRequest extends FormRequest
                     fn ($query) => $query->where('merchant_id', MerchantContext::id())->where('is_active', true)
                 ),
             ],
-            'warehouse_ids' => ['required', 'array', 'min:1'],
+            'warehouse_ids' => ['sometimes', 'nullable', 'array'],
             'warehouse_ids.*' => [
                 'required',
                 'integer',

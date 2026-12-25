@@ -15,9 +15,31 @@ class UpdateUserRequest extends FormRequest
 
     public function rules(): array
     {
+        $userId = (int) $this->route('user');
+
         return [
             'name' => 'required|string|max:100',
-            'phone' => 'nullable|string|max:20',
+            'username' => [
+                'sometimes',
+                'required',
+                'string',
+                'max:50',
+                'regex:/^[a-z0-9_\-]+$/',
+                Rule::unique('users', 'username')->ignore($userId),
+            ],
+            'email' => [
+                'sometimes',
+                'required',
+                'email',
+                'max:150',
+                Rule::unique('users', 'email')->ignore($userId),
+            ],
+            'phone' => [
+                'nullable',
+                'string',
+                'max:20',
+                Rule::unique('users', 'phone')->ignore($userId),
+            ],
             'is_active' => 'required|boolean',
             'role' => [
                 'required',
@@ -31,23 +53,27 @@ class UpdateUserRequest extends FormRequest
                 'nullable',
                 'array',
                 Rule::requiredIf(
-                    fn() => !$this->boolean('is_all_branches')
+                    fn () => ! $this->boolean('is_all_branches') && empty($this->input('warehouse_ids'))
                 ),
             ],
             'branch_ids.*' => 'integer|exists:branches,id',
+            'warehouse_ids' => 'nullable|array',
+            'warehouse_ids.*' => 'integer|exists:warehouses,id',
         ];
     }
 
     public function messages(): array
     {
         return [
-            'name.required' => 'Nama wajib diisi',
-            'username.required' => 'Username wajib diisi',
-            'username.regex' => 'Username ngga boleh pakai spasi',
-            'username.unique' => 'Username sudah digunakan',
-            'password.required' => 'Password wajib diisi',
-            'role.required' => 'Role wajib diisi',
-            'branch_ids.required' => 'Cabang wajib diisi ketika semua cabang dimatikan.',
+            'name.required' => 'Nama wajib diisi.',
+            'username.required' => 'Username wajib diisi.',
+            'username.regex' => 'Username hanya boleh huruf kecil, angka, tanda hubung (-), atau garis bawah (_).',
+            'username.unique' => 'Username sudah digunakan.',
+            'email.required' => 'Email wajib diisi.',
+            'email.email' => 'Format email tidak valid.',
+            'email.unique' => 'Email sudah digunakan.',
+            'role.required' => 'Role wajib dipilih.',
+            'branch_ids.required' => 'Minimal pilih 1 cabang atau gudang ketika akses semua lokasi dimatikan.',
         ];
     }
 }

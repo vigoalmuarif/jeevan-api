@@ -47,6 +47,11 @@ enum PurchaseOrderStatus: string
         return in_array($this, [self::Draft, self::RevisionRequested], true);
     }
 
+    public function canBeDeleted(): bool
+    {
+        return $this === self::Draft;
+    }
+
     public function canSubmit(): bool
     {
         return in_array($this, [self::Draft, self::RevisionRequested], true);

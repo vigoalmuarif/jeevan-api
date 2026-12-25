@@ -12,6 +12,7 @@ use Modules\Core\Traits\BelongsToMerchant;
 use Modules\Core\Traits\HasAudit;
 use Modules\ExtPurchaseRequest\Enums\PurchaseRequestSource;
 use Modules\ExtPurchaseRequest\Enums\PurchaseRequestStatus;
+use Modules\Inventory\Models\StockRequest;
 use Modules\Operational\Models\Branch;
 use Modules\Operational\Models\Warehouse;
 use Modules\User\Models\User;
@@ -30,6 +31,7 @@ class PurchaseRequest extends BaseModel
     protected $fillable = [
         'branch_id',
         'warehouse_id',
+        'stock_request_id',
         'document_number',
         'request_date',
         'required_date',
@@ -65,6 +67,11 @@ class PurchaseRequest extends BaseModel
     public function branch(): BelongsTo
     {
         return $this->belongsTo(Branch::class);
+    }
+
+    public function stockRequest(): BelongsTo
+    {
+        return $this->belongsTo(StockRequest::class, 'stock_request_id');
     }
 
     public function items(): HasMany

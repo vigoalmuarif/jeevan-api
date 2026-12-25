@@ -7,39 +7,55 @@ namespace Tests\Feature\Purchase;
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Request;
+use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\ExtPurchaseRequest\Enums\PurchaseRequestSource;
 use Modules\ExtPurchaseRequest\Enums\PurchaseRequestStatus;
-use Modules\ExtPurchaseRequest\Models\PurchaseRequest;
 use Modules\ExtPurchaseRequest\Services\PurchaseRequestService;
+use Modules\ExtPurchaseRequest\Transformers\PurchaseRequestListResource;
 use Modules\Merchant\Models\Merchant;
+use Modules\Purchase\Enums\PurchaseOrderStatus;
 use Modules\Purchase\Exceptions\PurchaseRuleException;
 use Modules\Purchase\Models\PurchaseApprovalRule;
 use Modules\Purchase\Models\PurchaseApprovalStep;
 use Modules\Purchase\Services\PurchaseApprovalService;
+use Modules\Purchase\Services\PurchaseAttachmentService;
 use Modules\Purchase\Services\PurchaseOrderService;
+use Modules\Purchase\Services\PurchasePdfService;
+use Modules\Purchase\Support\Numeric;
 use Modules\Purchase\Transformers\PurchaseOrderResource;
 use Modules\User\Models\User;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
 
 class PurchaseRequestLifecycleTest extends TestCase
 {
     private Merchant $merchantA;
+
     private Merchant $merchantB;
+
     private User $userA1;
+
     private User $userA2;
+
     private User $userB1;
+
     private PurchaseRequestService $prService;
+
     private PurchaseOrderService $poService;
+
     private PurchaseApprovalService $approvals;
 
     protected function setUp(): void
     {
         parent::setUp();
+        PurchaseRequestService::resetSchemaCache();
         MerchantContext::clear();
+        auth('merchant')->logout();
 
         if (DB::getDriverName() !== 'sqlite' || DB::connection()->getDatabaseName() !== ':memory:') {
             $this->markTestSkipped('These tests require the isolated in-memory SQLite database from phpunit.xml.');
@@ -51,6 +67,14 @@ class PurchaseRequestLifecycleTest extends TestCase
         $this->prService = app(PurchaseRequestService::class);
         $this->poService = app(PurchaseOrderService::class);
         $this->approvals = app(PurchaseApprovalService::class);
+    }
+
+    protected function tearDown(): void
+    {
+        PurchaseRequestService::resetSchemaCache();
+        auth('merchant')->logout();
+        MerchantContext::clear();
+        parent::tearDown();
     }
 
     public function test_request_disabled_blocks_create_and_convert(): void
@@ -597,14 +621,803 @@ class PurchaseRequestLifecycleTest extends TestCase
 
         // Maker submits own PO -> must transition to PendingApproval (not throw 422 SoD error)
         $submitted = $this->poService->submit($po);
-        $this->assertSame(\Modules\Purchase\Enums\PurchaseOrderStatus::PendingApproval, $submitted->status);
+        $this->assertSame(PurchaseOrderStatus::PendingApproval, $submitted->status);
         $this->assertSame($this->userA1->id, (int) $submitted->submitted_by);
 
         // Another approver approves -> Approved
         $this->actingAs($this->userA2, 'merchant');
         $approved = $this->poService->approve($submitted);
-        $this->assertSame(\Modules\Purchase\Enums\PurchaseOrderStatus::Approved, $approved->status);
+        $this->assertSame(PurchaseOrderStatus::Approved, $approved->status);
         $this->assertSame($this->userA2->id, (int) $approved->approved_by);
+    }
+
+    public function test_low_stock_suggestions_count_draft_and_pending_po_and_exclude_inactive_suppliers(): void
+    {
+        $this->actingAs($this->userA1, 'merchant');
+
+        // Variant 1: current stock = 12.5, min = 30, max = 50
+        DB::table('warehouse_stock_thresholds')->insert([
+            'merchant_id' => 1,
+            'warehouse_id' => 1,
+            'product_variant_id' => 1,
+            'min_quantity' => 30,
+            'max_quantity' => 50,
+            'is_active' => true,
+        ]);
+
+        // Supplier 2 (inactive) marked preferred; Supplier 1 (active) non-preferred
+        DB::table('product_supplier')->insert([
+            [
+                'merchant_id' => 1,
+                'product_id' => 1,
+                'supplier_id' => 2,
+                'is_preferred' => true,
+                'contract_price' => 4000,
+                'min_order_qty' => 5,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+            [
+                'merchant_id' => 1,
+                'product_id' => 1,
+                'supplier_id' => 1,
+                'is_preferred' => false,
+                'contract_price' => 4500,
+                'min_order_qty' => 5,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+        ]);
+
+        // Must skip inactive supplier 2 and pick active supplier 1
+        $suggestions = $this->prService->getLowStockSuggestions(1);
+        $this->assertCount(1, $suggestions);
+        $this->assertSame(1, $suggestions[0]['suggested_supplier_id']);
+
+        // Create & approve PR for 20 pcs (effective stock = 12.5 + 20 = 32.5 >= 30)
+        $pr = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '20', 'estimated_unit_price' => '4500']]
+        );
+        $this->prService->submit($pr);
+        $this->actingAs($this->userA2, 'merchant');
+        $this->prService->approve($pr);
+
+        // Convert PR into a DRAFT PO -> open_pr becomes 0, on_order (draft PO) MUST keep effective stock at 32.5!
+        $this->prService->convertToOrders([[
+            'supplier_id' => 1,
+            'warehouse_id' => 1,
+            'branch_id' => 1,
+            'order_date' => '2026-11-28',
+            'items' => [[
+                'purchase_request_item_id' => $pr->items->first()->id,
+                'unit_id' => 1,
+                'unit_quantity' => '20',
+                'unit_price' => '4500',
+            ]],
+        ]]);
+
+        $afterDraftPo = $this->prService->getLowStockSuggestions(1);
+        $this->assertEmpty($afterDraftPo, 'Draft PO created from PR must count toward on_order_stock to prevent double recommendation.');
+    }
+
+    public function test_approved_items_exclude_inactive_suppliers_and_inactive_products(): void
+    {
+        $this->actingAs($this->userA1, 'merchant');
+
+        DB::table('products')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'name' => 'Produk B',
+            'type' => 'product',
+            'track_stock' => true,
+            'can_be_sold' => true,
+            'can_be_purchased' => true,
+            'is_active' => true,
+        ]);
+        DB::table('product_variants')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'product_id' => 2,
+            'name' => 'Regular',
+            'sku' => 'SKU-B1',
+            'is_active' => true,
+        ]);
+        DB::table('product_variant_units')->insert([
+            'merchant_id' => 1,
+            'product_variant_id' => 2,
+            'unit_id' => 1,
+            'cost' => 3000,
+            'is_active' => true,
+        ]);
+        DB::table('product_unit_conversions')->insert([
+            'merchant_id' => 1,
+            'product_id' => 2,
+            'unit_id' => 1,
+            'conversion_value' => 1,
+            'is_base' => true,
+        ]);
+
+        // Inactive supplier 2 is preferred in product_supplier; active supplier 1 is non-preferred
+        DB::table('product_supplier')->insert([
+            [
+                'merchant_id' => 1,
+                'product_id' => 1,
+                'supplier_id' => 2,
+                'is_preferred' => true,
+                'contract_price' => 4000,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+            [
+                'merchant_id' => 1,
+                'product_id' => 1,
+                'supplier_id' => 1,
+                'is_preferred' => false,
+                'contract_price' => 4500,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ],
+        ]);
+
+        $pr = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [
+                ['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '5', 'suggested_supplier_id' => 1],
+                ['product_variant_id' => 2, 'unit_id' => 1, 'unit_quantity' => '5'],
+            ]
+        );
+        $this->prService->submit($pr);
+        $this->actingAs($this->userA2, 'merchant');
+        $this->prService->approve($pr);
+
+        // Deactivate variant 2 and supplier 1 post-approval -> variant 2 excluded, supplier 1 hidden
+        DB::table('product_variants')->where('id', 2)->update(['is_active' => false]);
+        DB::table('suppliers')->where('id', 1)->update(['is_active' => false]);
+
+        $approved = $this->prService->getApprovedItems(['purchase_request_id' => $pr->id]);
+        $this->assertCount(1, $approved);
+        $item = $approved->first();
+        $this->assertSame(1, (int) $item->product_variant_id);
+        $this->assertNull($item->getAttribute('preferred_supplier_id'));
+        $this->assertEmpty($item->getAttribute('supplier_catalogs'));
+    }
+
+    public function test_stock_request_source_guard_and_procured_qty_sync_on_update_and_close(): void
+    {
+        $this->actingAs($this->userA1, 'merchant');
+
+        // 1. Direct create with source=stock_request without stock_request_id must fail 422
+        try {
+            $this->prService->create(
+                ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28', 'source' => 'stock_request'],
+                [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '5']]
+            );
+            $this->fail('Direct create with source=stock_request without stock_request_id must throw ValidationException.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('source', $e->errors());
+        }
+
+        // 2. Escalated PR linked to StockRequest (approved qty = 10, initial procured = 6)
+        $srId = DB::table('stock_requests')->insertGetId([
+            'merchant_id' => 1,
+            'document_number' => 'SR-001',
+            'branch_id' => 1,
+            'destination_warehouse_id' => 1,
+            'request_date' => '2026-11-28',
+            'status' => 'partial_transferred',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        DB::table('stock_request_items')->insert([
+            'merchant_id' => 1,
+            'stock_request_id' => $srId,
+            'product_variant_id' => 1,
+            'unit_id' => 1,
+            'unit_quantity' => 10,
+            'conversion_rate' => 1,
+            'base_quantity' => 10,
+            'approved_base_quantity' => 10,
+            'transferred_base_quantity' => 0,
+            'procured_base_quantity' => 6,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $pr = $this->prService->create(
+            [
+                'warehouse_id' => 1,
+                'branch_id' => 1,
+                'stock_request_id' => $srId,
+                'request_date' => '2026-11-28',
+                'source' => 'stock_request',
+            ],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '6']]
+        );
+        $this->assertSame(PurchaseRequestSource::StockRequest, $pr->source);
+
+        // Update exceeding StockRequest remaining (10) -> fail 422
+        try {
+            $this->prService->update(
+                $pr,
+                ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+                [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '11']]
+            );
+            $this->fail('Update exceeding StockRequest approved quantity must fail ValidationException.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('items', $e->errors());
+        }
+
+        // Update increasing to 10 -> procured becomes 10 & SR status becomes transferred
+        $pr = $this->prService->update(
+            $pr,
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '10']]
+        );
+        $this->assertSame(PurchaseRequestSource::StockRequest, $pr->source);
+        $this->assertEquals(10.0, (float) DB::table('stock_request_items')->where('stock_request_id', $srId)->value('procured_base_quantity'));
+        $this->assertSame('transferred', DB::table('stock_requests')->where('id', $srId)->value('status'));
+
+        // Update decreasing to 8 -> procured becomes 8 & SR status becomes partial_transferred
+        $pr = $this->prService->update(
+            $pr,
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '8']]
+        );
+        $this->assertEquals(8.0, (float) DB::table('stock_request_items')->where('stock_request_id', $srId)->value('procured_base_quantity'));
+        $this->assertSame('partial_transferred', DB::table('stock_requests')->where('id', $srId)->value('status'));
+
+        // Submit, approve, convert 3 pcs to PO, then close remainder (5 pcs) -> procured rolls back to 3!
+        $this->prService->submit($pr);
+        $this->actingAs($this->userA2, 'merchant');
+        $this->prService->approve($pr);
+        $pr->refresh();
+
+        $this->prService->convertToOrders([[
+            'supplier_id' => 1,
+            'warehouse_id' => 1,
+            'branch_id' => 1,
+            'order_date' => '2026-11-28',
+            'items' => [[
+                'purchase_request_item_id' => $pr->items->first()->id,
+                'unit_id' => 1,
+                'unit_quantity' => '3',
+                'unit_price' => '5000',
+            ]],
+        ]]);
+
+        $closed = $this->prService->close($pr->id);
+        $this->assertSame(PurchaseRequestStatus::Closed, $closed->status);
+        $this->assertEquals(3.0, (float) DB::table('stock_request_items')->where('stock_request_id', $srId)->value('procured_base_quantity'));
+    }
+
+    public function test_find_and_paginate_preserve_historical_labels_after_master_soft_delete(): void
+    {
+        $this->actingAs($this->userA1, 'merchant');
+
+        $pr = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '5']]
+        );
+
+        // Soft-delete warehouse, branch, product, and product_variant
+        DB::table('warehouses')->where('id', 1)->update(['deleted_at' => now()]);
+        DB::table('branches')->where('id', 1)->update(['deleted_at' => now()]);
+        DB::table('products')->where('id', 1)->update(['deleted_at' => now()]);
+        DB::table('product_variants')->where('id', 1)->update(['deleted_at' => now()]);
+
+        $found = $this->prService->find($pr->id);
+        $this->assertSame('Gudang A', $found->warehouse?->name);
+        $this->assertSame('Cabang Utama A', $found->branch?->name);
+        $this->assertSame('Produk A', $found->items->first()->productVariant?->product?->name);
+        $this->assertSame('SKU-A1', $found->items->first()->productVariant?->sku);
+
+        $paginated = $this->prService->getPaginated();
+        $this->assertCount(1, $paginated->items());
+        $listed = $paginated->items()[0];
+        $this->assertSame('Gudang A', $listed->warehouse?->name);
+        $this->assertSame('Cabang Utama A', $listed->branch?->name);
+    }
+
+    public function test_null_estimated_price_uses_cost_fallback_to_prevent_approval_matrix_bypass(): void
+    {
+        $this->actingAs($this->userA1, 'merchant');
+
+        // Rule requires approval for PR >= 40,000
+        $this->approvals->createRule([
+            'document_type' => PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+            'level' => 1,
+            'name' => 'Approval Manager',
+            'min_amount' => 40000,
+            'user_id' => $this->userA2->id,
+            'is_active' => true,
+        ]);
+
+        // 10 PCS * fallback cost 5,000 = 50,000 (>= 40,000) even when estimated_unit_price is null
+        $pr = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '10', 'estimated_unit_price' => null]]
+        );
+        $this->prService->submit($pr);
+
+        $this->assertTrue(
+            $this->approvals->hasActivePendingStep(PurchaseApprovalRule::DOC_PURCHASE_REQUEST, $pr->id),
+            'Null estimated_unit_price must NOT bypass nominal approval matrix rules.'
+        );
+    }
+
+    public function test_same_user_cannot_approve_multiple_levels_when_separate_approver_enabled(): void
+    {
+        $this->setMerchantAPurchaseMeta(['request_enabled' => true, 'separate_approver' => true]);
+
+        DB::table('users')->insert([
+            'id' => 4,
+            'merchant_id' => 1,
+            'name' => 'Director A3',
+            'email' => 'a3@test.local',
+            'password' => bcrypt('secret'),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $userA3 = User::withoutGlobalScopes()->findOrFail(4);
+
+        DB::table('roles')->insert([
+            'id' => 1,
+            'merchant_id' => 1,
+            'name' => 'approver',
+            'guard_name' => 'merchant',
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        DB::table('model_has_roles')->insert([
+            ['role_id' => 1, 'model_type' => User::class, 'model_id' => $this->userA2->id, 'merchant_id' => 1],
+            ['role_id' => 1, 'model_type' => User::class, 'model_id' => $userA3->id, 'merchant_id' => 1],
+        ]);
+        setPermissionsTeamId(1);
+
+        $this->approvals->createRule([
+            'document_type' => PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+            'level' => 1,
+            'name' => 'Level 1',
+            'role_id' => 1,
+            'is_active' => true,
+        ]);
+        $this->approvals->createRule([
+            'document_type' => PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+            'level' => 2,
+            'name' => 'Level 2',
+            'role_id' => 1,
+            'is_active' => true,
+        ]);
+
+        $this->actingAs($this->userA1, 'merchant');
+        $pr = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '5', 'estimated_unit_price' => '5000']]
+        );
+        $this->prService->submit($pr);
+
+        // User A2 approves Level 1
+        $this->actingAs($this->userA2, 'merchant');
+        $afterL1 = $this->prService->approve($pr);
+        $this->assertSame(PurchaseRequestStatus::Submitted, $afterL1->status);
+
+        // Same User A2 must be blocked from approving Level 2 in the same cycle
+        try {
+            $this->prService->approve($pr);
+            $this->fail('Same user must not be allowed to approve multiple levels when separate_approver is enabled.');
+        } catch (PurchaseRuleException $e) {
+            $this->assertStringContainsString('tahap sebelumnya', mb_strtolower($e->getMessage()));
+        }
+
+        // Different eligible User A3 approves Level 2 -> Approved
+        $this->actingAs($userA3, 'merchant');
+        $afterL2 = $this->prService->approve($pr);
+        $this->assertSame(PurchaseRequestStatus::Approved, $afterL2->status);
+    }
+
+    public function test_branch_scoping_blocks_cross_branch_access_and_filters_listing(): void
+    {
+        Schema::create('user_branches', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('branch_id');
+        });
+
+        DB::table('branches')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'name' => 'Cabang Kedua A',
+            'code' => 'CB-A2',
+            'is_active' => true,
+        ]);
+        DB::table('warehouses')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'name' => 'Gudang Kedua A',
+            'code' => 'GD-A2',
+            'is_active' => true,
+        ]);
+        DB::table('branch_warehouses')->insert([
+            'merchant_id' => 1,
+            'branch_id' => 2,
+            'warehouse_id' => 2,
+            'is_active' => true,
+            'is_primary' => true,
+        ]);
+
+        // User A1 only has access to Branch 1; User A2 has all branches
+        DB::table('users')->where('id', $this->userA2->id)->update(['is_all_branches' => true]);
+        DB::table('user_branches')->insert([
+            'merchant_id' => 1,
+            'user_id' => $this->userA1->id,
+            'branch_id' => 1,
+        ]);
+
+        $this->actingAs($this->userA2->fresh(), 'merchant');
+        $prBranch2 = $this->prService->create(
+            ['warehouse_id' => 2, 'branch_id' => 2, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '4']]
+        );
+
+        $this->actingAs($this->userA1->fresh(), 'merchant');
+        $prBranch1 = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '3']]
+        );
+
+        $list = $this->prService->getPaginated();
+        $this->assertCount(1, $list->items());
+        $this->assertSame($prBranch1->id, $list->items()[0]->id);
+
+        $options = $this->prService->getOptions();
+        $this->assertSame([1], collect($options['branches'])->pluck('id')->all());
+        $this->assertSame([1], collect($options['warehouses'])->pluck('id')->all());
+
+        try {
+            $this->prService->find($prBranch2->id);
+            $this->fail('User scoped to Branch 1 must receive 403 when reading Branch 2 PR.');
+        } catch (HttpException $e) {
+            $this->assertSame(403, $e->getStatusCode());
+        }
+
+        try {
+            $this->prService->cancel($prBranch2->id, 'Coba batalkan cabang lain');
+            $this->fail('User scoped to Branch 1 must receive 403 when cancelling Branch 2 PR.');
+        } catch (HttpException $e) {
+            $this->assertSame(403, $e->getStatusCode());
+        }
+    }
+
+    public function test_list_pagination_filters_date_range_pending_my_approval_and_hydrates_progress_and_half_up(): void
+    {
+        $this->assertSame('10.01', Numeric::roundHalfUp('10.005', 2));
+        $this->assertSame('10.00', Numeric::roundHalfUp('10.004', 2));
+
+        $this->setMerchantAPurchaseMeta(['request_enabled' => true, 'separate_approver' => true]);
+
+        $this->actingAs($this->userA1, 'merchant');
+        $prOld = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-10', 'notes' => '100% diskon'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '10', 'estimated_unit_price' => '5000']]
+        );
+        $prRecent = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28', 'notes' => 'Normal note'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '10', 'estimated_unit_price' => '5000']]
+        );
+
+        $this->prService->submit($prRecent);
+
+        // Date range filter
+        $ranged = $this->prService->getPaginated(['date_from' => '2026-11-20', 'date_to' => '2026-11-30']);
+        $this->assertCount(1, $ranged->items());
+        $this->assertSame($prRecent->id, $ranged->items()[0]->id);
+
+        // LIKE wildcard '%' must be escaped literally
+        $escapedSearch = $this->prService->getPaginated(['search' => '100%']);
+        $this->assertCount(1, $escapedSearch->items());
+        $this->assertSame($prOld->id, $escapedSearch->items()[0]->id);
+
+        // Maker (userA1) must NOT see own PR in pending_my_approval when separate_approver is true
+        $makerPending = $this->prService->getPaginated(['pending_my_approval' => true]);
+        $this->assertCount(0, $makerPending->items());
+
+        // Approver (userA2) MUST see submitted PR and can_current_user_approve = true
+        $this->actingAs($this->userA2, 'merchant');
+        $approverPending = $this->prService->getPaginated(['pending_my_approval' => true]);
+        $this->assertCount(1, $approverPending->items());
+        $this->assertTrue((bool) $approverPending->items()[0]->getAttribute('can_current_user_approve'));
+
+        // Approve & convert 4 of 10 pcs -> ordered_percentage = 40
+        $this->prService->approve($prRecent);
+        $prRecent->refresh();
+        $this->prService->convertToOrders([[
+            'supplier_id' => 1,
+            'warehouse_id' => 1,
+            'branch_id' => 1,
+            'order_date' => '2026-11-28',
+            'items' => [[
+                'purchase_request_item_id' => $prRecent->items->first()->id,
+                'unit_id' => 1,
+                'unit_quantity' => '4',
+                'unit_price' => '5000',
+            ]],
+        ]]);
+
+        $afterConvert = $this->prService->getPaginated(['status' => 'partially_ordered']);
+        $this->assertCount(1, $afterConvert->items());
+        $payload = (new PurchaseRequestListResource($afterConvert->items()[0]))->toArray(Request::create('/'));
+        $this->assertSame(40, $payload['ordered_percentage']);
+        $this->assertSame('50000.00', $payload['estimated_total']);
+    }
+
+    public function test_summary_returns_accurate_counts_estimated_total_and_respects_filters_and_branch_scope(): void
+    {
+        DB::table('branches')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'name' => 'Cabang Kedua A',
+            'code' => 'CB-A2',
+            'is_active' => true,
+        ]);
+        DB::table('warehouses')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'name' => 'Gudang Kedua A',
+            'code' => 'GD-A2',
+            'is_active' => true,
+        ]);
+        DB::table('branch_warehouses')->insert([
+            'merchant_id' => 1,
+            'branch_id' => 2,
+            'warehouse_id' => 2,
+            'is_active' => true,
+            'is_primary' => true,
+        ]);
+
+        $this->actingAs($this->userA1, 'merchant');
+        // Branch 1 Draft: 2 * 10000 = 20000
+        $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '2', 'estimated_unit_price' => '10000']]
+        );
+        // Branch 1 Submitted -> Approved: 3 * 5000 = 15000
+        $prApproved = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '3', 'estimated_unit_price' => '5000']]
+        );
+        $this->prService->submit($prApproved);
+        $this->actingAs($this->userA2, 'merchant');
+        $this->prService->approve($prApproved);
+
+        // Branch 2 Submitted: 4 * 5000 = 20000
+        $this->actingAs($this->userA1, 'merchant');
+        $prBranch2 = $this->prService->create(
+            ['warehouse_id' => 2, 'branch_id' => 2, 'request_date' => '2026-11-29'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '4', 'estimated_unit_price' => '5000']]
+        );
+        $this->prService->submit($prBranch2);
+
+        // Full visibility (no user_branches restriction yet)
+        $summaryAll = $this->prService->getSummary();
+        $this->assertSame(3, $summaryAll['total_count']);
+        $this->assertSame(1, $summaryAll['draft_count']);
+        $this->assertSame(1, $summaryAll['submitted_count']);
+        $this->assertSame(1, $summaryAll['approved_open_count']);
+        $this->assertSame('55000.00', $summaryAll['total_estimated_amount']);
+
+        // Filtered by status=submitted
+        $summarySubmitted = $this->prService->getSummary(['status' => 'submitted']);
+        $this->assertSame(1, $summarySubmitted['total_count']);
+        $this->assertSame(1, $summarySubmitted['submitted_count']);
+        $this->assertSame('20000.00', $summarySubmitted['total_estimated_amount']);
+
+        // Scope userA1 to Branch 1 -> must only include Branch 1 PRs (total 2, amount 35000.00)
+        Schema::create('user_branches', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('branch_id');
+        });
+        DB::table('user_branches')->insert([
+            'merchant_id' => 1,
+            'user_id' => $this->userA1->id,
+            'branch_id' => 1,
+        ]);
+        $this->actingAs($this->userA1->fresh(), 'merchant');
+        $summaryScoped = $this->prService->getSummary();
+        $this->assertSame(2, $summaryScoped['total_count']);
+        $this->assertSame(0, $summaryScoped['submitted_count']);
+        $this->assertSame('35000.00', $summaryScoped['total_estimated_amount']);
+    }
+
+    public function test_export_csv_includes_utf8_bom_sanitizes_formula_injection_and_respects_branch_scope(): void
+    {
+        DB::table('branches')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'name' => 'Cabang Kedua A',
+            'code' => 'CB-A2',
+            'is_active' => true,
+        ]);
+        DB::table('warehouses')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'name' => 'Gudang Kedua A',
+            'code' => 'GD-A2',
+            'is_active' => true,
+        ]);
+        DB::table('branch_warehouses')->insert([
+            'merchant_id' => 1,
+            'branch_id' => 2,
+            'warehouse_id' => 2,
+            'is_active' => true,
+            'is_primary' => true,
+        ]);
+
+        $this->actingAs($this->userA1, 'merchant');
+        $prBranch1 = $this->prService->create(
+            [
+                'warehouse_id' => 1,
+                'branch_id' => 1,
+                'request_date' => '2026-11-28',
+                'notes' => '=CMD("calc") berbahaya',
+            ],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '2', 'estimated_unit_price' => '7500']]
+        );
+        $prBranch2 = $this->prService->create(
+            [
+                'warehouse_id' => 2,
+                'branch_id' => 2,
+                'request_date' => '2026-11-28',
+                'notes' => 'Cabang dua rahasia',
+            ],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '1', 'estimated_unit_price' => '5000']]
+        );
+
+        Schema::create('user_branches', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('branch_id');
+        });
+        DB::table('user_branches')->insert([
+            'merchant_id' => 1,
+            'user_id' => $this->userA1->id,
+            'branch_id' => 1,
+        ]);
+        $this->actingAs($this->userA1->fresh(), 'merchant');
+
+        $response = $this->prService->streamExportCsv();
+        $this->assertSame('text/csv; charset=UTF-8', $response->headers->get('content-type'));
+
+        ob_start();
+        $response->sendContent();
+        $csv = (string) ob_get_clean();
+
+        $this->assertStringStartsWith("\xEF\xBB\xBF", $csv);
+        $this->assertStringContainsString($prBranch1->document_number, $csv);
+        $this->assertStringContainsString("'=CMD(\"\"calc\"\") berbahaya", $csv);
+        $this->assertStringNotContainsString($prBranch2->document_number, $csv);
+        $this->assertStringNotContainsString('Cabang dua rahasia', $csv);
+    }
+
+    public function test_pdf_generation_renders_purchase_request_document_cleanly(): void
+    {
+        $this->actingAs($this->userA1, 'merchant');
+        $pr = $this->prService->create(
+            [
+                'warehouse_id' => 1,
+                'branch_id' => 1,
+                'request_date' => '2026-11-28',
+                'required_date' => '2026-12-03',
+                'notes' => 'Cetak PDF PR Enterprise',
+            ],
+            [
+                [
+                    'product_variant_id' => 1,
+                    'unit_id' => 1,
+                    'unit_quantity' => '5',
+                    'suggested_supplier_id' => 1,
+                    'estimated_unit_price' => '5000',
+                ],
+            ]
+        );
+
+        $loaded = $this->prService->find($pr->id);
+        $steps = $this->approvals->getDocumentApprovalSummary(PurchaseApprovalRule::DOC_PURCHASE_REQUEST, $loaded->id)['approval_steps'] ?? [];
+
+        [$pdf, $filename] = app(PurchasePdfService::class)->purchaseRequest($loaded, $steps);
+        $output = $pdf->output();
+
+        $this->assertStringEndsWith('.pdf', $filename);
+        $this->assertStringStartsWith('%PDF-', $output);
+        $this->assertGreaterThan(1000, strlen($output));
+    }
+
+    public function test_purchase_attachment_supports_purchase_request_with_merchant_and_branch_isolation(): void
+    {
+        Storage::fake('local');
+
+        DB::table('branches')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'name' => 'Cabang Kedua A',
+            'code' => 'CB-A2',
+            'is_active' => true,
+        ]);
+        DB::table('warehouses')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'name' => 'Gudang Kedua A',
+            'code' => 'GD-A2',
+            'is_active' => true,
+        ]);
+        DB::table('branch_warehouses')->insert([
+            'merchant_id' => 1,
+            'branch_id' => 2,
+            'warehouse_id' => 2,
+            'is_active' => true,
+            'is_primary' => true,
+        ]);
+
+        $this->actingAs($this->userA1, 'merchant');
+        $prBranch1 = $this->prService->create(
+            ['warehouse_id' => 1, 'branch_id' => 1, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '3']]
+        );
+        $prBranch2 = $this->prService->create(
+            ['warehouse_id' => 2, 'branch_id' => 2, 'request_date' => '2026-11-28'],
+            [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '3']]
+        );
+
+        /** @var PurchaseAttachmentService $attachments */
+        $attachments = app(PurchaseAttachmentService::class);
+        $file = UploadedFile::fake()->create('penawaran.pdf', 64, 'application/pdf');
+        $uploaded = $attachments->upload('purchase_request', $prBranch1->id, $file, 'Penawaran Vendor');
+
+        $this->assertSame('purchase_request', $uploaded->document_type);
+        $this->assertSame('Penawaran Vendor', $uploaded->label);
+        $this->assertCount(1, $attachments->list('purchase_request', $prBranch1->id));
+
+        // Non-owner user scoped to Branch 1 must be blocked (403) when accessing Branch 2 PR attachments
+        Schema::create('user_branches', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('branch_id');
+        });
+        DB::table('user_branches')->insert([
+            'merchant_id' => 1,
+            'user_id' => $this->userA1->id,
+            'branch_id' => 1,
+        ]);
+        $this->actingAs($this->userA1->fresh(), 'merchant');
+
+        try {
+            $attachments->list('purchase_request', $prBranch2->id);
+            $this->fail('User scoped to Branch 1 must receive 403 for Branch 2 PR attachments.');
+        } catch (HttpException $e) {
+            $this->assertSame(403, $e->getStatusCode());
+        }
+
+        // Cross-merchant isolation must fail with 404
+        MerchantContext::set($this->merchantB);
+        $this->actingAs($this->userB1, 'merchant');
+
+        try {
+            $attachments->list('purchase_request', $prBranch1->id);
+            $this->fail('Merchant B must receive 404 for Merchant A PR attachments.');
+        } catch (HttpException $e) {
+            $this->assertSame(404, $e->getStatusCode());
+        }
+
+        // Merchant A cleanup (delete uploaded attachment)
+        MerchantContext::set($this->merchantA);
+        $this->actingAs($this->userA1->fresh(), 'merchant');
+        $attachments->delete((int) $uploaded->id);
+        $this->assertCount(0, $attachments->list('purchase_request', $prBranch1->id));
     }
 
     private function setMerchantAPurchaseMeta(array $purchaseMeta): void
@@ -699,11 +1512,13 @@ class PurchaseRequestLifecycleTest extends TestCase
     private function createSchema(): void
     {
         foreach ([
+            'purchase_attachments',
+            'user_branches',
             'purchase_return_items', 'purchase_returns', 'goods_receipt_items', 'goods_receipts',
             'purchase_approval_steps', 'purchase_approval_rules', 'model_has_roles', 'roles',
             'purchase_request_order_links', 'purchase_order_items', 'purchase_orders',
-            'purchase_request_items', 'purchase_requests', 'warehouse_stock_thresholds',
-            'warehouse_stocks', 'product_supplier', 'product_unit_conversions',
+            'purchase_request_items', 'purchase_requests', 'stock_request_items', 'stock_requests',
+            'warehouse_stock_thresholds', 'warehouse_stocks', 'product_supplier', 'product_unit_conversions',
             'product_variant_units', 'product_variants', 'products', 'units', 'suppliers',
             'branch_warehouses', 'warehouses', 'branches', 'users', 'merchants',
         ] as $table) {
@@ -723,6 +1538,8 @@ class PurchaseRequestLifecycleTest extends TestCase
             $table->string('name');
             $table->string('email')->unique();
             $table->string('password');
+            $table->boolean('is_owner')->default(false);
+            $table->boolean('is_all_branches')->default(false);
             $table->timestamps();
             $table->softDeletes();
         });
@@ -836,11 +1653,53 @@ class PurchaseRequestLifecycleTest extends TestCase
             $table->boolean('is_active')->default(true);
             $table->timestamps();
         });
+        Schema::create('stock_requests', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->string('document_number');
+            $table->unsignedBigInteger('branch_id');
+            $table->unsignedBigInteger('destination_warehouse_id');
+            $table->unsignedBigInteger('source_warehouse_id')->nullable();
+            $table->date('request_date');
+            $table->date('expected_date')->nullable();
+            $table->string('status', 25)->default('draft');
+            $table->text('notes')->nullable();
+            $table->timestamp('submitted_at')->nullable();
+            $table->unsignedBigInteger('submitted_by')->nullable();
+            $table->timestamp('approved_at')->nullable();
+            $table->unsignedBigInteger('approved_by')->nullable();
+            $table->timestamp('rejected_at')->nullable();
+            $table->unsignedBigInteger('rejected_by')->nullable();
+            $table->string('reject_reason')->nullable();
+            $table->timestamp('cancelled_at')->nullable();
+            $table->unsignedBigInteger('cancelled_by')->nullable();
+            $table->string('cancel_reason')->nullable();
+            $table->unsignedBigInteger('created_by')->nullable();
+            $table->unsignedBigInteger('updated_by')->nullable();
+            $table->timestamps();
+            $table->softDeletes();
+        });
+        Schema::create('stock_request_items', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->unsignedBigInteger('stock_request_id');
+            $table->unsignedBigInteger('product_variant_id');
+            $table->unsignedBigInteger('unit_id');
+            $table->decimal('unit_quantity', 20, 4);
+            $table->decimal('conversion_rate', 20, 6);
+            $table->decimal('base_quantity', 20, 4);
+            $table->decimal('approved_base_quantity', 20, 4)->nullable();
+            $table->decimal('transferred_base_quantity', 20, 4)->default(0);
+            $table->decimal('procured_base_quantity', 20, 4)->default(0);
+            $table->string('notes')->nullable();
+            $table->timestamps();
+        });
         Schema::create('purchase_requests', function (Blueprint $table) {
             $table->id();
             $table->unsignedBigInteger('merchant_id');
             $table->unsignedBigInteger('branch_id')->nullable();
             $table->unsignedBigInteger('warehouse_id');
+            $table->unsignedBigInteger('stock_request_id')->nullable();
             $table->string('document_number', 50);
             $table->date('request_date');
             $table->date('required_date')->nullable();
@@ -1027,6 +1886,20 @@ class PurchaseRequestLifecycleTest extends TestCase
             $table->unsignedBigInteger('acted_by')->nullable();
             $table->timestamp('acted_at')->nullable();
             $table->text('notes')->nullable();
+            $table->timestamps();
+        });
+        Schema::create('purchase_attachments', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->string('document_type', 30);
+            $table->unsignedBigInteger('document_id');
+            $table->string('label', 120)->nullable();
+            $table->string('original_name', 255);
+            $table->string('disk', 30)->default('local');
+            $table->string('path', 500);
+            $table->string('mime_type', 100);
+            $table->unsignedBigInteger('size_bytes');
+            $table->unsignedBigInteger('uploaded_by')->nullable();
             $table->timestamps();
         });
     }

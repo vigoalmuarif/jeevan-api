@@ -4,6 +4,7 @@ namespace Modules\Core\Abstracts;
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Foundation\Http\FormRequest;
+use Modules\Core\Helpers\MerchantContext;
 
 /**
  * Dasar semua Form Request yang berada di dalam konteks merchant.
@@ -37,7 +38,11 @@ abstract class BaseFormRequest extends FormRequest
      */
     protected function merchantId(): int
     {
-        return (int) $this->user('merchant')->merchant_id;
+        $contextId = MerchantContext::id();
+
+        return $contextId !== null
+            ? (int) $contextId
+            : (int) $this->user('merchant')->merchant_id;
     }
 
     protected function isUpdate(): bool

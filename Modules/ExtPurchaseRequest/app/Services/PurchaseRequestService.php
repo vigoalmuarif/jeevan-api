@@ -7,14 +7,19 @@ namespace Modules\ExtPurchaseRequest\Services;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\ExtPurchaseRequest\Enums\PurchaseRequestSource;
 use Modules\ExtPurchaseRequest\Enums\PurchaseRequestStatus;
 use Modules\ExtPurchaseRequest\Models\PurchaseRequest;
 use Modules\ExtPurchaseRequest\Models\PurchaseRequestItem;
+use Modules\Inventory\Services\StockRequestService;
 use Modules\Purchase\Exceptions\PurchaseRuleException;
+use Modules\Purchase\Models\PurchaseApprovalRule;
+use Modules\Purchase\Models\PurchaseApprovalStep;
 use Modules\Purchase\Models\PurchaseOrder;
+use Modules\Purchase\Services\PurchaseApprovalService;
 use Modules\Purchase\Services\PurchaseDocumentNumberService;
 use Modules\Purchase\Services\PurchaseLineResolver;
 use Modules\Purchase\Services\PurchaseOrderService;
@@ -22,6 +27,7 @@ use Modules\Purchase\Services\PurchaseSettingsResolver;
 use Modules\Purchase\Support\Numeric;
 use Modules\Purchase\Support\Quantity;
 use Modules\Purchase\Support\SeparationOfDuties;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 /**
  * Purchase Request (PR): permintaan pembelian internal. Tidak menggerakkan stok maupun hutang.
@@ -29,7 +35,19 @@ use Modules\Purchase\Support\SeparationOfDuties;
  */
 class PurchaseRequestService
 {
-    private const HEADER_FIELDS = ['branch_id', 'warehouse_id', 'request_date', 'required_date', 'notes'];
+    private const HEADER_FIELDS = ['branch_id', 'warehouse_id', 'stock_request_id', 'request_date', 'required_date', 'notes'];
+
+    /** @var array<string, bool> */
+    private static array $columnCache = [];
+
+    /** @var array<string, bool> */
+    private static array $tableCache = [];
+
+    public static function resetSchemaCache(): void
+    {
+        self::$columnCache = [];
+        self::$tableCache = [];
+    }
 
     public function __construct(
         private readonly PurchaseLineResolver $lineResolver,
@@ -37,7 +55,7 @@ class PurchaseRequestService
         private readonly PurchaseSettingsResolver $settings,
         private readonly PurchaseOrderService $orders,
         private readonly PurchaseRequestOrderLinker $links,
-        private readonly \Modules\Purchase\Services\PurchaseApprovalService $approvals,
+        private readonly PurchaseApprovalService $approvals,
     ) {}
 
     // -------------------------------------------------------
@@ -46,10 +64,12 @@ class PurchaseRequestService
 
     public function getPaginated(array $filters = [], int $perPage = 15)
     {
-        $this->requireMerchant();
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
         $perPage = min(max($perPage, 1), 100);
 
         $estimatedTotalSub = DB::table('purchase_request_items as pri')
+            ->whereColumn('pri.merchant_id', 'purchase_requests.merchant_id')
             ->whereColumn('pri.purchase_request_id', 'purchase_requests.id')
             ->selectRaw('COALESCE(SUM(CASE WHEN pri.estimated_unit_price IS NOT NULL THEN pri.unit_quantity * pri.estimated_unit_price ELSE 0 END), 0)');
 
@@ -57,11 +77,146 @@ class PurchaseRequestService
             ->select('purchase_requests.*')
             ->selectSub($estimatedTotalSub, 'estimated_total_sum')
             ->with([
-                'warehouse:id,name,code',
-                'branch:id,name,code',
+                'warehouse' => fn ($q) => $q->withTrashed()->select(['id', 'name', 'code']),
+                'branch' => fn ($q) => $q->withTrashed()->select(['id', 'name', 'code']),
+                'stockRequest' => fn ($q) => $q->withTrashed()->select(['id', 'document_number']),
                 'creator:id,name',
             ])
             ->withCount('items');
+
+        $this->applyListFilters($query, $filters, $merchantId, $accessibleBranchIds);
+        $this->applyListSorting($query, $filters);
+
+        $paginator = $query->paginate($perPage);
+        $this->hydrateListMetadata($paginator->getCollection(), $merchantId);
+
+        return $paginator;
+    }
+
+    public function getSummary(array $filters = []): array
+    {
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+
+        $baseQuery = PurchaseRequest::query();
+        $this->applyListFilters($baseQuery, $filters, $merchantId, $accessibleBranchIds);
+
+        $counts = (clone $baseQuery)
+            ->reorder()
+            ->select([])
+            ->selectRaw("
+                COUNT(*) as total_count,
+                COALESCE(SUM(CASE WHEN purchase_requests.status = 'draft' THEN 1 ELSE 0 END), 0) as draft_count,
+                COALESCE(SUM(CASE WHEN purchase_requests.status = 'submitted' THEN 1 ELSE 0 END), 0) as submitted_count,
+                COALESCE(SUM(CASE WHEN purchase_requests.status = 'revision_requested' THEN 1 ELSE 0 END), 0) as revision_requested_count,
+                COALESCE(SUM(CASE WHEN purchase_requests.status IN ('approved', 'partially_ordered') THEN 1 ELSE 0 END), 0) as approved_open_count,
+                COALESCE(SUM(CASE WHEN purchase_requests.status = 'ordered' THEN 1 ELSE 0 END), 0) as ordered_count,
+                COALESCE(SUM(CASE WHEN purchase_requests.status IN ('rejected', 'closed', 'cancelled') THEN 1 ELSE 0 END), 0) as closed_cancelled_count
+            ")
+            ->first();
+
+        $totalEstimated = DB::table('purchase_request_items as pri')
+            ->where('pri.merchant_id', $merchantId)
+            ->whereIn('pri.purchase_request_id', (clone $baseQuery)->select('purchase_requests.id'))
+            ->selectRaw('COALESCE(SUM(CASE WHEN pri.estimated_unit_price IS NOT NULL THEN pri.unit_quantity * pri.estimated_unit_price ELSE 0 END), 0) as total_estimated')
+            ->value('total_estimated');
+
+        return [
+            'total_count' => (int) ($counts->total_count ?? 0),
+            'draft_count' => (int) ($counts->draft_count ?? 0),
+            'submitted_count' => (int) ($counts->submitted_count ?? 0),
+            'revision_requested_count' => (int) ($counts->revision_requested_count ?? 0),
+            'approved_open_count' => (int) ($counts->approved_open_count ?? 0),
+            'ordered_count' => (int) ($counts->ordered_count ?? 0),
+            'closed_cancelled_count' => (int) ($counts->closed_cancelled_count ?? 0),
+            'total_estimated_amount' => Numeric::roundHalfUp($totalEstimated ?? '0', 2),
+        ];
+    }
+
+    public function streamExportCsv(array $filters = []): StreamedResponse
+    {
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+        $tz = data_get(MerchantContext::get()?->metadata, 'timezone') ?: config('app.timezone', 'Asia/Jakarta');
+
+        $estimatedTotalSub = DB::table('purchase_request_items as pri')
+            ->whereColumn('pri.merchant_id', 'purchase_requests.merchant_id')
+            ->whereColumn('pri.purchase_request_id', 'purchase_requests.id')
+            ->selectRaw('COALESCE(SUM(CASE WHEN pri.estimated_unit_price IS NOT NULL THEN pri.unit_quantity * pri.estimated_unit_price ELSE 0 END), 0)');
+
+        $query = PurchaseRequest::query()
+            ->select('purchase_requests.*')
+            ->selectSub($estimatedTotalSub, 'estimated_total_sum')
+            ->with([
+                'warehouse' => fn ($q) => $q->withTrashed()->select(['id', 'name', 'code']),
+                'branch' => fn ($q) => $q->withTrashed()->select(['id', 'name', 'code']),
+                'stockRequest' => fn ($q) => $q->withTrashed()->select(['id', 'document_number']),
+                'creator:id,name',
+            ])
+            ->withCount('items');
+
+        $this->applyListFilters($query, $filters, $merchantId, $accessibleBranchIds);
+        $this->applyListSorting($query, $filters);
+
+        $filename = 'purchase-request-'.now($tz)->format('Ymd-His').'.csv';
+
+        return response()->streamDownload(function () use ($query) {
+            $out = fopen('php://output', 'w');
+            if ($out === false) {
+                return;
+            }
+
+            fwrite($out, "\xEF\xBB\xBF");
+            fputcsv($out, [
+                'No. Dokumen',
+                'Tanggal Permintaan',
+                'Target Butuh',
+                'Sumber',
+                'No. Permintaan Stok',
+                'Lokasi / Gudang',
+                'Cabang Peminta',
+                'Jumlah Item',
+                'Estimasi Total',
+                'Status',
+                'Pemohon',
+                'Catatan',
+            ]);
+
+            $query->chunk(500, function (Collection $chunk) use ($out) {
+                foreach ($chunk as $row) {
+                    $sourceLabel = $row->source instanceof PurchaseRequestSource
+                        ? $row->source->label()
+                        : (string) $row->source;
+                    $statusLabel = $row->status instanceof PurchaseRequestStatus
+                        ? $row->status->label()
+                        : (string) $row->status;
+
+                    fputcsv($out, [
+                        $this->csvSafe((string) $row->document_number),
+                        $row->request_date?->format('Y-m-d') ?? '',
+                        $row->required_date?->format('Y-m-d') ?? '',
+                        $this->csvSafe($sourceLabel),
+                        $this->csvSafe((string) ($row->stockRequest?->document_number ?? '')),
+                        $this->csvSafe((string) ($row->warehouse?->name ?? '')),
+                        $this->csvSafe((string) ($row->branch?->name ?? '')),
+                        (int) ($row->items_count ?? 0),
+                        Numeric::roundHalfUp($row->estimated_total_sum ?? '0', 2),
+                        $this->csvSafe($statusLabel),
+                        $this->csvSafe((string) ($row->creator?->name ?? '')),
+                        $this->csvSafe((string) ($row->notes ?? '')),
+                    ]);
+                }
+            });
+
+            fclose($out);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
+    }
+
+    private function applyListFilters($query, array $filters, int $merchantId, ?array $accessibleBranchIds): void
+    {
+        $this->applyBranchScope($query, $accessibleBranchIds, $merchantId);
 
         if (! empty($filters['status'])) {
             $query->where('status', $filters['status']);
@@ -75,14 +230,26 @@ class PurchaseRequestService
         if (! empty($filters['source'])) {
             $query->where('source', $filters['source']);
         }
+        if (! empty($filters['date_from']) && is_string($filters['date_from'])) {
+            $query->whereDate('request_date', '>=', trim($filters['date_from']));
+        }
+        if (! empty($filters['date_to']) && is_string($filters['date_to'])) {
+            $query->whereDate('request_date', '<=', trim($filters['date_to']));
+        }
+        if (! empty($filters['pending_my_approval'])) {
+            $this->applyPendingMyApprovalFilter($query, $merchantId);
+        }
         if (! empty($filters['search'])) {
-            $term = '%'.mb_strtolower(trim((string) $filters['search'])).'%';
+            $term = '%'.$this->escapeLike(mb_strtolower(trim((string) $filters['search']))).'%';
             $query->where(function ($q) use ($term) {
-                $q->whereRaw('LOWER(document_number) LIKE ?', [$term])
-                    ->orWhereRaw("LOWER(COALESCE(notes, '')) LIKE ?", [$term]);
+                $q->whereRaw("LOWER(document_number) LIKE ? ESCAPE '\\'", [$term])
+                    ->orWhereRaw("LOWER(COALESCE(notes, '')) LIKE ? ESCAPE '\\'", [$term]);
             });
         }
+    }
 
+    private function applyListSorting($query, array $filters): void
+    {
         $allowedSorts = ['document_number', 'request_date', 'required_date', 'status', 'created_at', 'id'];
         $sortBy = is_string($filters['sort_by'] ?? null) && in_array($filters['sort_by'], $allowedSorts, true)
             ? $filters['sort_by']
@@ -94,31 +261,38 @@ class PurchaseRequestService
         } else {
             $query->orderByDesc('request_date')->orderByDesc('id');
         }
+    }
 
-        return $query->paginate($perPage);
+    private function csvSafe(string $value): string
+    {
+        return preg_match('/^[\t\r\n]*[=+\-@\t\r]/', $value) === 1 ? "'".$value : $value;
     }
 
     public function find(int $id): PurchaseRequest
     {
-        $this->requireMerchant();
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
 
         $request = PurchaseRequest::query()
             ->with([
-                'warehouse:id,name,code',
-                'branch:id,name,code',
+                'warehouse' => fn ($q) => $q->withTrashed()->select(['id', 'name', 'code']),
+                'branch' => fn ($q) => $q->withTrashed()->select(['id', 'name', 'code']),
+                'stockRequest' => fn ($q) => $q->withTrashed()->select(['id', 'document_number']),
                 'creator:id,name',
                 'submitter:id,name',
                 'approver:id,name',
                 'rejecter:id,name',
                 'canceller:id,name',
                 'closer:id,name',
-                'items.productVariant.product:id,name,can_be_sold',
+                'items.productVariant' => fn ($q) => $q->withTrashed()->select(['id', 'product_id', 'sku', 'name']),
+                'items.productVariant.product' => fn ($q) => $q->withTrashed()->select(['id', 'name', 'can_be_sold']),
                 'items.unit:id,name,code',
                 'items.suggestedSupplier:id,name,code',
                 'items.orderLinks.orderItem.purchaseOrder:id,document_number,status,order_date',
             ])
             ->findOrFail($id);
 
+        $this->assertRequestAccessible($request, $accessibleBranchIds, $merchantId);
         $this->attachAvailableUnits($request);
 
         return $request;
@@ -183,17 +357,77 @@ class PurchaseRequestService
     public function getOptions(): array
     {
         $merchantId = $this->requireMerchant();
-        $warehouses = DB::table('warehouses')
-            ->where('merchant_id', $merchantId)
-            ->where('is_active', true)
-            ->whereNull('deleted_at')
-            ->orderBy('name')
-            ->get(['id', 'name', 'code', 'type']);
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+        $hasSystemOutletCol = $this->hasColumn('warehouses', 'is_system_outlet');
+        $warehouseCols = ['id', 'name', 'code', 'type'];
+        if ($hasSystemOutletCol) {
+            $warehouseCols[] = 'is_system_outlet';
+        }
 
-        $branches = DB::table('branches')
+        $branchWarehousesQuery = DB::table('branch_warehouses')
+            ->where('merchant_id', $merchantId)
+            ->where('is_active', true);
+
+        if ($accessibleBranchIds !== null) {
+            if ($accessibleBranchIds === []) {
+                $branchWarehousesQuery->whereRaw('1 = 0');
+            } else {
+                $branchWarehousesQuery->whereIn('branch_id', $accessibleBranchIds);
+            }
+        }
+
+        $branchWarehouses = $branchWarehousesQuery->get(['branch_id', 'warehouse_id', 'is_primary']);
+        $accessibleWarehouseIds = $accessibleBranchIds !== null
+            ? $branchWarehouses->pluck('warehouse_id')->map(fn ($id) => (int) $id)->unique()->values()->all()
+            : null;
+
+        $branchByWarehouse = $branchWarehouses
+            ->sortByDesc('is_primary')
+            ->groupBy('warehouse_id')
+            ->map(fn ($rows) => (int) $rows->first()->branch_id);
+
+        $warehousesQuery = DB::table('warehouses')
             ->where('merchant_id', $merchantId)
             ->where('is_active', true)
-            ->whereNull('deleted_at')
+            ->whereNull('deleted_at');
+
+        if ($accessibleWarehouseIds !== null) {
+            if ($accessibleWarehouseIds === []) {
+                $warehousesQuery->whereRaw('1 = 0');
+            } else {
+                $warehousesQuery->whereIn('id', $accessibleWarehouseIds);
+            }
+        }
+
+        $warehouses = $warehousesQuery
+            ->orderBy('name')
+            ->get($warehouseCols)
+            ->map(function ($w) use ($hasSystemOutletCol, $branchByWarehouse) {
+                return [
+                    'id' => (int) $w->id,
+                    'name' => $w->name,
+                    'code' => $w->code,
+                    'type' => $w->type ?? 'storage',
+                    'is_system_outlet' => $hasSystemOutletCol ? (bool) ($w->is_system_outlet ?? false) : false,
+                    'branch_id' => $branchByWarehouse->get($w->id),
+                ];
+            })
+            ->values();
+
+        $branchesQuery = DB::table('branches')
+            ->where('merchant_id', $merchantId)
+            ->where('is_active', true)
+            ->whereNull('deleted_at');
+
+        if ($accessibleBranchIds !== null) {
+            if ($accessibleBranchIds === []) {
+                $branchesQuery->whereRaw('1 = 0');
+            } else {
+                $branchesQuery->whereIn('id', $accessibleBranchIds);
+            }
+        }
+
+        $branches = $branchesQuery
             ->orderBy('name')
             ->get(['id', 'name', 'code']);
 
@@ -204,15 +438,11 @@ class PurchaseRequestService
             ->orderBy('name')
             ->get(['id', 'name', 'code']);
 
-        $branchWarehouses = DB::table('branch_warehouses')
-            ->where('merchant_id', $merchantId)
-            ->where('is_active', true)
-            ->get(['branch_id', 'warehouse_id', 'is_primary']);
-
         $settings = $this->settings->get();
 
         return [
             'warehouses' => $warehouses,
+            'has_physical_warehouses' => $warehouses->contains(fn (array $w) => ! $w['is_system_outlet']),
             'branches' => $branches,
             'branch_warehouses' => $branchWarehouses,
             'suppliers' => $suppliers,
@@ -331,12 +561,12 @@ class PurchaseRequestService
 
         // Filter pencarian (case-insensitive untuk PostgreSQL & SQLite)
         if ($search !== '') {
-            $lowerSearch = mb_strtolower($search);
+            $lowerSearch = $this->escapeLike(mb_strtolower($search));
             $like = "%{$lowerSearch}%";
             $query->where(function ($builder) use ($like) {
-                $builder->whereRaw('LOWER(p.name) LIKE ?', [$like])
-                    ->orWhereRaw('LOWER(COALESCE(pv.name, \'\')) LIKE ?', [$like])
-                    ->orWhereRaw('LOWER(pv.sku) LIKE ?', [$like]);
+                $builder->whereRaw("LOWER(p.name) LIKE ? ESCAPE '\\'", [$like])
+                    ->orWhereRaw("LOWER(COALESCE(pv.name, '')) LIKE ? ESCAPE '\\'", [$like])
+                    ->orWhereRaw("LOWER(pv.sku) LIKE ? ESCAPE '\\'", [$like]);
             });
         }
 
@@ -414,6 +644,17 @@ class PurchaseRequestService
             : collect();
 
         // 3. Ambil supplier utama aktif (prioritaskan is_preferred jika kolom tersedia)
+        $hasPreferredCol = $this->hasColumn('product_supplier', 'is_preferred');
+        $hasContractCol = $this->hasColumn('product_supplier', 'contract_price');
+        $hasLastPriceCol = $this->hasColumn('product_supplier', 'last_purchase_price');
+        $supplierSelect = ['ps.product_id', 'ps.supplier_id'];
+        if ($hasContractCol) {
+            $supplierSelect[] = 'ps.contract_price';
+        }
+        if ($hasLastPriceCol) {
+            $supplierSelect[] = 'ps.last_purchase_price';
+        }
+
         $suppliersByProduct = DB::table('product_supplier as ps')
             ->join('suppliers as s', 's.id', '=', 'ps.supplier_id')
             ->where('ps.merchant_id', $merchantId)
@@ -422,11 +663,11 @@ class PurchaseRequestService
             ->whereNull('s.deleted_at')
             ->whereIn('ps.product_id', $productIds)
             ->when(
-                \Illuminate\Support\Facades\Schema::hasColumn('product_supplier', 'is_preferred'),
+                $hasPreferredCol,
                 fn ($q) => $q->orderByDesc('ps.is_preferred'),
             )
             ->orderBy('ps.id')
-            ->get(['ps.product_id', 'ps.supplier_id'])
+            ->get($supplierSelect)
             ->groupBy('product_id');
 
         // 4. Cek keanggotaan katalog cabang untuk penandaan badge & prioritas urutan
@@ -457,11 +698,26 @@ class PurchaseRequestService
             $typeLabel = $variant->can_be_sold
                 ? ($isInBranchCatalog ? '[Jual]' : '[Di Luar Katalog]')
                 : '[Non-Jual]';
-            $stockLabel = $warehouseId ? ' (Stok: ' . rtrim(rtrim(number_format($onHandStock, 4, '.', ''), '0'), '.') . ')' : '';
-            $variantSuffix = $variant->variant_name ? ' / ' . $variant->variant_name : '';
+            $stockLabel = $warehouseId ? ' (Stok: '.rtrim(rtrim(number_format($onHandStock, 4, '.', ''), '0'), '.').')' : '';
+            $variantSuffix = $variant->variant_name ? ' / '.$variant->variant_name : '';
             $label = "{$variant->product_name}{$variantSuffix} · SKU {$variant->sku} {$typeLabel}{$stockLabel}";
 
-            $suggestedSupplierId = $suppliersByProduct->get($variant->product_id)?->first()?->supplier_id;
+            $preferredSupplier = $suppliersByProduct->get($variant->product_id)?->first();
+            $suggestedSupplierId = $preferredSupplier?->supplier_id;
+            $suggestedUnitPrice = null;
+            if ($preferredSupplier) {
+                $contract = property_exists($preferredSupplier, 'contract_price') && $preferredSupplier->contract_price !== null
+                    ? (float) $preferredSupplier->contract_price
+                    : 0.0;
+                $lastPurchase = property_exists($preferredSupplier, 'last_purchase_price') && $preferredSupplier->last_purchase_price !== null
+                    ? (float) $preferredSupplier->last_purchase_price
+                    : 0.0;
+                if ($contract > 0) {
+                    $suggestedUnitPrice = $contract;
+                } elseif ($lastPurchase > 0) {
+                    $suggestedUnitPrice = $lastPurchase;
+                }
+            }
 
             return [
                 'selection' => (string) $variant->product_variant_id,
@@ -474,15 +730,11 @@ class PurchaseRequestService
                 'is_in_branch_catalog' => $isInBranchCatalog,
                 'on_hand_stock' => $onHandStock,
                 'suggested_supplier_id' => $suggestedSupplierId ? (int) $suggestedSupplierId : null,
+                'suggested_unit_price' => $suggestedUnitPrice,
                 'label' => $label,
                 'units' => $units,
             ];
         });
-
-        // Saat mode terbuka (all / include_unassigned) dengan konteks cabang, prioritaskan produk katalog cabang di atas
-        if ($catalogBranchIds !== [] && ! $scopeCtx['should_filter']) {
-            $mapped = $mapped->sortBy(fn (array $item) => $item['is_in_branch_catalog'] ? 0 : 1);
-        }
 
         return $mapped->values()->all();
     }
@@ -498,6 +750,8 @@ class PurchaseRequestService
         if ($warehouseId <= 0) {
             return [];
         }
+
+        $this->assertLocationAccessible($warehouseId, $branchId, $this->accessibleBranchIds($merchantId), $merchantId);
 
         if ($branchId !== null) {
             $isLinked = DB::table('branch_warehouses')
@@ -575,13 +829,13 @@ class PurchaseRequestService
         $variantIds = $thresholds->pluck('product_variant_id')->all();
         $productIds = $thresholds->pluck('product_id')->unique()->all();
 
-        // Hitung qty on-order dari PO terbuka (approved / partially_received) untuk gudang ini
+        // Hitung qty on-order dari seluruh PO terbuka (termasuk draft & pending approval) untuk gudang ini
         $onOrderByVariant = DB::table('purchase_order_items as poi')
             ->join('purchase_orders as po', 'po.id', '=', 'poi.purchase_order_id')
             ->where('po.merchant_id', $merchantId)
             ->where('poi.merchant_id', $merchantId)
             ->where('po.warehouse_id', $warehouseId)
-            ->whereIn('po.status', ['approved', 'partially_received'])
+            ->whereIn('po.status', ['draft', 'pending_approval', 'revision_requested', 'approved', 'partially_received'])
             ->whereNull('po.deleted_at')
             ->whereIn('poi.product_variant_id', $variantIds)
             ->groupBy('poi.product_variant_id')
@@ -639,12 +893,16 @@ class PurchaseRequestService
             ->get()
             ->groupBy('product_variant_id');
 
-        $suppliersByProduct = DB::table('product_supplier')
-            ->where('merchant_id', $merchantId)
-            ->whereIn('product_id', $productIds)
-            ->orderByDesc('is_preferred')
-            ->orderBy('id')
-            ->get()
+        $suppliersByProduct = DB::table('product_supplier as ps')
+            ->join('suppliers as s', 's.id', '=', 'ps.supplier_id')
+            ->where('ps.merchant_id', $merchantId)
+            ->where('s.merchant_id', $merchantId)
+            ->where('s.is_active', true)
+            ->whereNull('s.deleted_at')
+            ->whereIn('ps.product_id', $productIds)
+            ->orderByDesc('ps.is_preferred')
+            ->orderBy('ps.id')
+            ->get(['ps.*'])
             ->groupBy('product_id');
 
         $suggestions = [];
@@ -686,8 +944,8 @@ class PurchaseRequestService
                     : (float) $baseUnit['unit_cost']);
 
             $typeLabel = $row->can_be_sold ? '[Jual]' : '[Non-Jual]';
-            $stockLabel = ' (Stok: ' . rtrim(rtrim(number_format($currentStock, 4, '.', ''), '0'), '.') . ')';
-            $variantSuffix = $row->variant_name ? ' / ' . $row->variant_name : '';
+            $stockLabel = ' (Stok: '.rtrim(rtrim(number_format($currentStock, 4, '.', ''), '0'), '.').')';
+            $variantSuffix = $row->variant_name ? ' / '.$row->variant_name : '';
 
             $suggestions[] = [
                 'selection' => (string) $row->product_variant_id,
@@ -714,17 +972,27 @@ class PurchaseRequestService
         return $suggestions;
     }
 
-    public function getApprovedItems(array $filters = []): Collection
+    public function getApprovedItems(array $filters = [], int $limit = 200): Collection
     {
         $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
         $defaultTaxRate = (float) $this->settings->get()->defaultTaxRate;
 
         $items = PurchaseRequestItem::query()
-            ->whereHas('purchaseRequest', function ($q) use ($filters) {
+            ->whereHas('purchaseRequest', function ($q) use ($filters, $accessibleBranchIds, $merchantId) {
                 $q->whereIn('status', [PurchaseRequestStatus::Approved, PurchaseRequestStatus::PartiallyOrdered])
                     ->when($filters['purchase_request_id'] ?? null, fn ($q, $id) => $q->whereKey((int) $id))
                     ->when($filters['warehouse_id'] ?? null, fn ($q, $id) => $q->where('warehouse_id', (int) $id))
                     ->when($filters['branch_id'] ?? null, fn ($q, $id) => $q->where('branch_id', (int) $id));
+                $this->applyBranchScope($q, $accessibleBranchIds, $merchantId, 'purchase_requests');
+            })
+            ->whereHas('productVariant', function ($q) {
+                $q->where('is_active', true)
+                    ->whereHas('product', fn ($p) => $p
+                        ->where('is_active', true)
+                        ->whereIn('type', ['product', 'raw_material', 'semi_finished'])
+                        ->where('track_stock', true)
+                        ->where('can_be_purchased', true));
             })
             ->when($filters['product_variant_id'] ?? null, fn ($q, $id) => $q->where('product_variant_id', (int) $id))
             ->whereRaw('base_quantity > ordered_base_quantity')
@@ -735,10 +1003,10 @@ class PurchaseRequestService
                 'productVariant:id,product_id,sku,name',
                 'productVariant.product:id,name,tax_rate',
                 'unit:id,name,code',
-                'suggestedSupplier:id,name,code',
+                'suggestedSupplier:id,name,code,is_active',
             ])
             ->orderByDesc('id')
-            ->limit(200)
+            ->limit(max(1, $limit))
             ->get();
 
         if ($items->isEmpty()) {
@@ -752,21 +1020,25 @@ class PurchaseRequestService
             ->values()
             ->all();
 
-        // 1 query batch ke katalog harga supplier (product_supplier) agar bebas N+1
+        // 1 query batch ke katalog harga supplier aktif (product_supplier) agar bebas N+1
         $catalogsByProduct = $productIds !== []
-            ? DB::table('product_supplier')
-                ->where('merchant_id', $merchantId)
-                ->whereIn('product_id', $productIds)
-                ->orderByDesc('is_preferred')
-                ->orderBy('id')
+            ? DB::table('product_supplier as ps')
+                ->join('suppliers as s', 's.id', '=', 'ps.supplier_id')
+                ->where('ps.merchant_id', $merchantId)
+                ->where('s.merchant_id', $merchantId)
+                ->where('s.is_active', true)
+                ->whereNull('s.deleted_at')
+                ->whereIn('ps.product_id', $productIds)
+                ->orderByDesc('ps.is_preferred')
+                ->orderBy('ps.id')
                 ->get([
-                    'product_id',
-                    'supplier_id',
-                    'contract_price',
-                    'last_purchase_price',
-                    'min_order_qty',
-                    'lead_time_days',
-                    'is_preferred',
+                    'ps.product_id',
+                    'ps.supplier_id',
+                    'ps.contract_price',
+                    'ps.last_purchase_price',
+                    'ps.min_order_qty',
+                    'ps.lead_time_days',
+                    'ps.is_preferred',
                 ])
                 ->groupBy('product_id')
             : collect();
@@ -795,8 +1067,9 @@ class PurchaseRequestService
     public function getApprovedItemOptions(string $type, string $search = ''): Collection
     {
         $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
         $term = mb_strtolower(trim($search));
-        $like = '%'.str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $term).'%';
+        $like = '%'.$this->escapeLike($term).'%';
         $statuses = [
             PurchaseRequestStatus::Approved->value,
             PurchaseRequestStatus::PartiallyOrdered->value,
@@ -805,16 +1078,20 @@ class PurchaseRequestService
         if ($type === 'purchase_request') {
             $query = DB::table('purchase_requests as pr')
                 ->where('pr.merchant_id', $merchantId)
+                ->whereNull('pr.deleted_at')
                 ->whereIn('pr.status', $statuses)
-                ->whereExists(function ($q) {
+                ->whereExists(function ($q) use ($merchantId) {
                     $q->selectRaw('1')
                         ->from('purchase_request_items as pri')
                         ->whereColumn('pri.purchase_request_id', 'pr.id')
+                        ->where('pri.merchant_id', $merchantId)
                         ->whereRaw('pri.base_quantity > pri.ordered_base_quantity');
                 });
 
+            $this->applyBranchScope($query, $accessibleBranchIds, $merchantId, 'pr');
+
             if ($term !== '') {
-                $query->whereRaw('LOWER(pr.document_number) LIKE ?', [$like]);
+                $query->whereRaw("LOWER(pr.document_number) LIKE ? ESCAPE '\\'", [$like]);
             }
 
             return $query
@@ -830,20 +1107,24 @@ class PurchaseRequestService
 
             $query = DB::table("{$table} as t")
                 ->where('t.merchant_id', $merchantId)
-                ->whereExists(function ($q) use ($merchantId, $statuses, $column) {
+                ->whereNull('t.deleted_at')
+                ->whereExists(function ($q) use ($merchantId, $statuses, $column, $accessibleBranchIds) {
                     $q->selectRaw('1')
                         ->from('purchase_requests as pr')
                         ->join('purchase_request_items as pri', 'pri.purchase_request_id', '=', 'pr.id')
                         ->whereColumn("pr.{$column}", 't.id')
                         ->where('pr.merchant_id', $merchantId)
+                        ->where('pri.merchant_id', $merchantId)
+                        ->whereNull('pr.deleted_at')
                         ->whereIn('pr.status', $statuses)
                         ->whereRaw('pri.base_quantity > pri.ordered_base_quantity');
+                    $this->applyBranchScope($q, $accessibleBranchIds, $merchantId, 'pr');
                 });
 
             if ($term !== '') {
                 $query->where(function ($q) use ($like) {
-                    $q->whereRaw('LOWER(t.name) LIKE ?', [$like])
-                        ->orWhereRaw("LOWER(COALESCE(t.code, '')) LIKE ?", [$like]);
+                    $q->whereRaw("LOWER(t.name) LIKE ? ESCAPE '\\'", [$like])
+                        ->orWhereRaw("LOWER(COALESCE(t.code, '')) LIKE ? ESCAPE '\\'", [$like]);
                 });
             }
 
@@ -862,21 +1143,26 @@ class PurchaseRequestService
                 ->join('products as p', 'p.id', '=', 'pv.product_id')
                 ->where('pv.merchant_id', $merchantId)
                 ->where('p.merchant_id', $merchantId)
-                ->whereExists(function ($q) use ($merchantId, $statuses) {
+                ->whereNull('pv.deleted_at')
+                ->whereNull('p.deleted_at')
+                ->whereExists(function ($q) use ($merchantId, $statuses, $accessibleBranchIds) {
                     $q->selectRaw('1')
                         ->from('purchase_request_items as pri')
                         ->join('purchase_requests as pr', 'pr.id', '=', 'pri.purchase_request_id')
                         ->whereColumn('pri.product_variant_id', 'pv.id')
                         ->where('pr.merchant_id', $merchantId)
+                        ->where('pri.merchant_id', $merchantId)
+                        ->whereNull('pr.deleted_at')
                         ->whereIn('pr.status', $statuses)
                         ->whereRaw('pri.base_quantity > pri.ordered_base_quantity');
+                    $this->applyBranchScope($q, $accessibleBranchIds, $merchantId, 'pr');
                 });
 
             if ($term !== '') {
                 $query->where(function ($q) use ($like) {
-                    $q->whereRaw('LOWER(pv.sku) LIKE ?', [$like])
-                        ->orWhereRaw("LOWER(COALESCE(pv.name, '')) LIKE ?", [$like])
-                        ->orWhereRaw('LOWER(p.name) LIKE ?', [$like]);
+                    $q->whereRaw("LOWER(pv.sku) LIKE ? ESCAPE '\\'", [$like])
+                        ->orWhereRaw("LOWER(COALESCE(pv.name, '')) LIKE ? ESCAPE '\\'", [$like])
+                        ->orWhereRaw("LOWER(p.name) LIKE ? ESCAPE '\\'", [$like]);
                 });
             }
 
@@ -903,15 +1189,24 @@ class PurchaseRequestService
         $this->assertEnabled();
 
         return DB::transaction(function () use ($data, $lines) {
+            $source = $this->source($data);
+            if ($source === PurchaseRequestSource::StockRequest && empty($data['stock_request_id'])) {
+                throw ValidationException::withMessages([
+                    'source' => 'Sumber Permintaan Stok hanya dapat dibuat melalui eskalasi Permintaan Stok.',
+                ]);
+            }
+
             $warehouseId = (int) $data['warehouse_id'];
             $branchId = isset($data['branch_id']) && $data['branch_id'] !== '' ? (int) $data['branch_id'] : null;
+            $merchantId = $this->requireMerchant();
+            $this->assertLocationAccessible($warehouseId, $branchId, $this->accessibleBranchIds($merchantId), $merchantId);
             $this->assertWarehouse($warehouseId, $branchId);
             $items = $this->prepareItems($lines, $warehouseId, $branchId);
 
-            $request = new PurchaseRequest();
+            $request = new PurchaseRequest;
             $request->fill(array_merge(
                 Arr::only($data, self::HEADER_FIELDS),
-                ['source' => $this->source($data), 'document_number' => $this->numbers->generate('purchase_request')],
+                ['source' => $source, 'document_number' => $this->numbers->generate('purchase_request')],
             ));
             $request->save();
             $request->items()->createMany($items);
@@ -934,19 +1229,48 @@ class PurchaseRequestService
 
             $warehouseId = (int) $data['warehouse_id'];
             $branchId = isset($data['branch_id']) && $data['branch_id'] !== '' ? (int) $data['branch_id'] : null;
+            $merchantId = $this->requireMerchant();
+            $this->assertLocationAccessible($warehouseId, $branchId, $this->accessibleBranchIds($merchantId), $merchantId);
             $this->assertWarehouse($warehouseId, $branchId);
             $items = $this->prepareItems($lines, $warehouseId, $branchId);
 
-            $headerData = Arr::only($data, self::HEADER_FIELDS);
-            if (array_key_exists('source', $data) && $data['source'] !== null && $data['source'] !== '') {
-                $headerData['source'] = $this->source($data);
+            $headerData = Arr::except(Arr::only($data, self::HEADER_FIELDS), ['stock_request_id']);
+            if ($request->stock_request_id !== null) {
+                $headerData['source'] = $request->source === PurchaseRequestSource::StockRequest
+                    ? $request->source
+                    : PurchaseRequestSource::StockRequest;
+            } elseif (array_key_exists('source', $data) && $data['source'] !== null && $data['source'] !== '') {
+                $parsedSource = $this->source($data);
+                if ($parsedSource === PurchaseRequestSource::StockRequest) {
+                    throw ValidationException::withMessages([
+                        'source' => 'Sumber Permintaan Stok hanya berlaku untuk PR hasil eskalasi Permintaan Stok.',
+                    ]);
+                }
+                $headerData['source'] = $parsedSource;
+            }
+
+            $stockRequestId = $request->stock_request_id ? (int) $request->stock_request_id : null;
+            $oldBaseByVariant = [];
+            if ($stockRequestId !== null) {
+                $request->loadMissing('items');
+                $oldBaseByVariant = $this->aggregateBaseByVariantForStockRequest($request);
             }
 
             $request->fill($headerData)->save();
             $request->items()->delete();
             $request->items()->createMany($items);
+            $request->load('items');
 
-            return $request->load('items');
+            if ($stockRequestId !== null && class_exists(StockRequestService::class)) {
+                $newBaseByVariant = $this->aggregateBaseByVariantForStockRequest($request);
+                app(StockRequestService::class)->syncProcurementFromPurchaseRequestUpdate(
+                    $stockRequestId,
+                    $oldBaseByVariant,
+                    $newBaseByVariant,
+                );
+            }
+
+            return $request;
         });
     }
 
@@ -961,7 +1285,15 @@ class PurchaseRequestService
                 throw new PurchaseRuleException('Hanya Purchase Request berstatus draft yang dapat dihapus. PR lain harus dibatalkan atau ditutup.');
             }
 
+            $request->loadMissing('items');
+            $stockRequestId = $request->stock_request_id ? (int) $request->stock_request_id : null;
+            $reverted = $this->aggregateBaseByVariantForStockRequest($request);
+
             $request->delete(); // soft delete
+
+            if ($stockRequestId !== null && $reverted !== [] && class_exists(StockRequestService::class)) {
+                app(StockRequestService::class)->rollbackProcurementFromPurchaseRequest($stockRequestId, $reverted);
+            }
         });
     }
 
@@ -979,12 +1311,12 @@ class PurchaseRequestService
                 throw new PurchaseRuleException('Purchase Request tanpa item tidak dapat diajukan.');
             }
 
-            $estimatedTotal = $this->calculateEstimatedTotal($request);
+            $approvalAmount = $this->calculateApprovalAmount($request);
 
             $this->approvals->initiateApproval(
-                \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+                PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
                 (int) $request->id,
-                $estimatedTotal,
+                $approvalAmount,
                 $request->branch_id !== null ? (int) $request->branch_id : null,
             );
 
@@ -1018,13 +1350,14 @@ class PurchaseRequestService
             }
 
             if ($this->approvals->hasActivePendingStep(
-                \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+                PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
                 (int) $request->id
             )) {
                 $result = $this->approvals->approveCurrentStep(
-                    \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+                    PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
                     (int) $request->id,
                     $notes,
+                    enforceDistinctApprover: $separateApprover,
                 );
 
                 if (! $result['fully_approved']) {
@@ -1054,13 +1387,13 @@ class PurchaseRequestService
             }
 
             if ($this->approvals->hasActivePendingStep(
-                \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+                PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
                 (int) $request->id,
             )) {
                 $this->approvals->decideNegativeOnCurrentStep(
-                    \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+                    PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
                     (int) $request->id,
-                    \Modules\Purchase\Models\PurchaseApprovalStep::STATUS_REJECTED,
+                    PurchaseApprovalStep::STATUS_REJECTED,
                     $reason,
                 );
             }
@@ -1071,6 +1404,17 @@ class PurchaseRequestService
                 'rejected_by' => auth('merchant')->id(),
                 'reject_reason' => $reason,
             ])->save();
+
+            if ($request->stock_request_id !== null && class_exists(StockRequestService::class)) {
+                $request->loadMissing('items');
+                $reverted = $this->aggregateBaseByVariantForStockRequest($request);
+                if ($reverted !== []) {
+                    app(StockRequestService::class)->rollbackProcurementFromPurchaseRequest(
+                        (int) $request->stock_request_id,
+                        $reverted,
+                    );
+                }
+            }
 
             return $request;
         });
@@ -1088,13 +1432,13 @@ class PurchaseRequestService
             }
 
             if ($this->approvals->hasActivePendingStep(
-                \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+                PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
                 (int) $request->id,
             )) {
                 $this->approvals->decideNegativeOnCurrentStep(
-                    \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+                    PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
                     (int) $request->id,
-                    \Modules\Purchase\Models\PurchaseApprovalStep::STATUS_REVISION_REQUESTED,
+                    PurchaseApprovalStep::STATUS_REVISION_REQUESTED,
                     $reason,
                 );
             }
@@ -1111,7 +1455,7 @@ class PurchaseRequestService
     private function calculateEstimatedTotal(PurchaseRequest $request): string
     {
         $items = $request->items()->get(['unit_quantity', 'estimated_unit_price']);
-        $total = '0.00';
+        $total = '0.0000';
 
         foreach ($items as $item) {
             if ($item->estimated_unit_price !== null) {
@@ -1120,7 +1464,161 @@ class PurchaseRequestService
             }
         }
 
-        return number_format((float) $total, 2, '.', '');
+        return Numeric::roundHalfUp($total, 2);
+    }
+
+    /**
+     * Hitung nilai nominal untuk evaluasi Approval Matrix.
+     * Jika item tidak memiliki estimated_unit_price, gunakan fallback bertingkat:
+     * contract_price -> last_purchase_price -> product_variant_units.cost (atau base unit cost * conversion_rate)
+     * agar rule approval berbasis nominal tidak dapat di-bypass dengan mengosongkan harga estimasi.
+     */
+    private function calculateApprovalAmount(PurchaseRequest $request): string
+    {
+        $merchantId = $this->requireMerchant();
+        $items = $request->items()->get([
+            'product_variant_id',
+            'unit_id',
+            'unit_quantity',
+            'conversion_rate',
+            'estimated_unit_price',
+            'suggested_supplier_id',
+        ]);
+
+        if ($items->isEmpty()) {
+            return '0.00';
+        }
+
+        $missingItems = $items->filter(fn ($item) => $item->estimated_unit_price === null);
+        if ($missingItems->isEmpty()) {
+            $total = '0.0000';
+            foreach ($items as $item) {
+                $line = bcmul((string) $item->unit_quantity, (string) $item->estimated_unit_price, 4);
+                $total = bcadd($total, $line, 4);
+            }
+
+            return Numeric::roundHalfUp($total, 2);
+        }
+
+        $missingVariantIds = $missingItems->pluck('product_variant_id')->unique()->values()->all();
+
+        // 1. Batch query product_id & HPP master (product_variant_units)
+        $variantRows = DB::table('product_variants as pv')
+            ->join('products as p', 'p.id', '=', 'pv.product_id')
+            ->leftJoin('product_variant_units as pvu', function ($join) use ($merchantId) {
+                $join->on('pvu.product_variant_id', '=', 'pv.id')
+                    ->where('pvu.merchant_id', '=', $merchantId)
+                    ->where('pvu.is_active', '=', true)
+                    ->whereNull('pvu.deleted_at');
+            })
+            ->leftJoin('product_unit_conversions as puc', function ($join) use ($merchantId) {
+                $join->on('puc.product_id', '=', 'p.id')
+                    ->on('puc.unit_id', '=', 'pvu.unit_id')
+                    ->where('puc.merchant_id', '=', $merchantId);
+            })
+            ->where('pv.merchant_id', $merchantId)
+            ->where('p.merchant_id', $merchantId)
+            ->whereIn('pv.id', $missingVariantIds)
+            ->get([
+                'pv.id as product_variant_id',
+                'pv.product_id',
+                'pvu.unit_id',
+                'pvu.cost as unit_cost',
+                'puc.is_base',
+            ]);
+
+        $productByVariant = [];
+        $unitCostByVariantUnit = [];
+        $baseCostByVariant = [];
+        foreach ($variantRows as $vr) {
+            $vid = (int) $vr->product_variant_id;
+            $productByVariant[$vid] = (int) $vr->product_id;
+            if ($vr->unit_id !== null && $vr->unit_cost !== null) {
+                $costStr = Numeric::string($vr->unit_cost, '0');
+                $unitCostByVariantUnit["{$vid}:{$vr->unit_id}"] = $costStr;
+                if ((bool) $vr->is_base && ! isset($baseCostByVariant[$vid])) {
+                    $baseCostByVariant[$vid] = $costStr;
+                }
+            }
+        }
+
+        // 2. Batch query katalog supplier aktif (contract_price -> last_purchase_price)
+        $missingProductIds = array_values(array_unique(array_values($productByVariant)));
+        $catalogsByProduct = collect();
+        $hasContract = $this->hasColumn('product_supplier', 'contract_price');
+        $hasLastPrice = $this->hasColumn('product_supplier', 'last_purchase_price');
+        if ($missingProductIds !== [] && ($hasContract || $hasLastPrice) && $this->hasTable('product_supplier')) {
+            $cols = ['ps.product_id', 'ps.supplier_id'];
+            if ($hasContract) {
+                $cols[] = 'ps.contract_price';
+            }
+            if ($hasLastPrice) {
+                $cols[] = 'ps.last_purchase_price';
+            }
+            $hasPreferred = $this->hasColumn('product_supplier', 'is_preferred');
+
+            $catalogsByProduct = DB::table('product_supplier as ps')
+                ->join('suppliers as s', 's.id', '=', 'ps.supplier_id')
+                ->where('ps.merchant_id', $merchantId)
+                ->where('s.merchant_id', $merchantId)
+                ->where('s.is_active', true)
+                ->whereNull('s.deleted_at')
+                ->whereIn('ps.product_id', $missingProductIds)
+                ->when($hasPreferred, fn ($q) => $q->orderByDesc('ps.is_preferred'))
+                ->orderBy('ps.id')
+                ->get($cols)
+                ->groupBy('product_id');
+        }
+
+        $total = '0.0000';
+        foreach ($items as $item) {
+            $unitPrice = null;
+            if ($item->estimated_unit_price !== null) {
+                $unitPrice = Numeric::string($item->estimated_unit_price, '0');
+            } else {
+                $vid = (int) $item->product_variant_id;
+                $conv = Numeric::string($item->conversion_rate, '1');
+                $productId = $productByVariant[$vid] ?? null;
+                $catalogs = $productId ? ($catalogsByProduct->get($productId) ?? collect()) : collect();
+                $catalog = null;
+                if ($item->suggested_supplier_id) {
+                    $catalog = $catalogs->firstWhere('supplier_id', (int) $item->suggested_supplier_id);
+                }
+                $catalog ??= $catalogs->first();
+
+                if ($catalog) {
+                    $contract = property_exists($catalog, 'contract_price') && $catalog->contract_price !== null
+                        ? Numeric::string($catalog->contract_price, '0')
+                        : '0';
+                    $lastPrice = property_exists($catalog, 'last_purchase_price') && $catalog->last_purchase_price !== null
+                        ? Numeric::string($catalog->last_purchase_price, '0')
+                        : '0';
+
+                    if (bccomp($contract, '0', 4) > 0) {
+                        $unitPrice = bcmul($contract, $conv, 4);
+                    } elseif (bccomp($lastPrice, '0', 4) > 0) {
+                        $unitPrice = bcmul($lastPrice, $conv, 4);
+                    }
+                }
+
+                if ($unitPrice === null) {
+                    $directCost = $unitCostByVariantUnit["{$vid}:{$item->unit_id}"] ?? '0';
+                    $baseCost = $baseCostByVariant[$vid] ?? '0';
+                    if (bccomp($directCost, '0', 4) > 0) {
+                        $unitPrice = $directCost;
+                    } elseif (bccomp($baseCost, '0', 4) > 0) {
+                        $unitPrice = bcmul($baseCost, $conv, 4);
+                    } else {
+                        $unitPrice = '0';
+                    }
+                }
+            }
+
+            $line = bcmul((string) $item->unit_quantity, $unitPrice, 4);
+            $total = bcadd($total, $line, 4);
+        }
+
+        return Numeric::roundHalfUp($total, 2);
     }
 
     public function cancel(int|PurchaseRequest $request, string $reason): PurchaseRequest
@@ -1140,7 +1638,7 @@ class PurchaseRequestService
 
             if ($request->status === PurchaseRequestStatus::Submitted) {
                 $this->approvals->cancelActiveSteps(
-                    \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+                    PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
                     (int) $request->id,
                 );
             }
@@ -1151,6 +1649,17 @@ class PurchaseRequestService
                 'cancelled_by' => auth('merchant')->id(),
                 'cancel_reason' => $reason,
             ])->save();
+
+            if ($request->stock_request_id !== null && class_exists(StockRequestService::class)) {
+                $request->loadMissing('items');
+                $reverted = $this->aggregateBaseByVariantForStockRequest($request);
+                if ($reverted !== []) {
+                    app(StockRequestService::class)->rollbackProcurementFromPurchaseRequest(
+                        (int) $request->stock_request_id,
+                        $reverted,
+                    );
+                }
+            }
 
             return $request;
         });
@@ -1168,11 +1677,28 @@ class PurchaseRequestService
                 throw new PurchaseRuleException('Hanya PR yang disetujui atau dipesan sebagian yang dapat ditutup.');
             }
 
+            $request->loadMissing('items');
+            $remainingByVariant = [];
+            foreach ($request->items as $item) {
+                $remaining = bcsub((string) $item->base_quantity, (string) $item->ordered_base_quantity, 4);
+                if (bccomp($remaining, '0', 4) > 0) {
+                    $vid = (int) $item->product_variant_id;
+                    $remainingByVariant[$vid] = bcadd($remainingByVariant[$vid] ?? '0', $remaining, 4);
+                }
+            }
+
             $request->forceFill([
                 'status' => PurchaseRequestStatus::Closed,
                 'closed_at' => now(),
                 'closed_by' => auth('merchant')->id(),
             ])->save();
+
+            if ($request->stock_request_id !== null && $remainingByVariant !== [] && class_exists(StockRequestService::class)) {
+                app(StockRequestService::class)->rollbackProcurementFromPurchaseRequest(
+                    (int) $request->stock_request_id,
+                    $remainingByVariant,
+                );
+            }
 
             return $request;
         });
@@ -1218,7 +1744,10 @@ class PurchaseRequestService
                 throw new PurchaseRuleException('Ada item Purchase Request yang tidak ditemukan atau telah diubah bersamaan.');
             }
 
+            $accessibleBranchIds = $this->accessibleBranchIds($this->requireMerchant());
+            $merchantId = $this->requireMerchant();
             foreach ($requests as $request) {
+                $this->assertRequestAccessible($request, $accessibleBranchIds, $merchantId);
                 if (! $request->status->canConvert()) {
                     throw new PurchaseRuleException("PR {$request->document_number} belum disetujui atau sudah tidak dapat dipesan.");
                 }
@@ -1272,6 +1801,8 @@ class PurchaseRequestService
         $groupWarehouseId = (int) $group['warehouse_id'];
         $groupBranchId = isset($group['branch_id']) && $group['branch_id'] !== '' ? (int) $group['branch_id'] : null;
 
+        $merchantId = $this->requireMerchant();
+        $this->assertLocationAccessible($groupWarehouseId, $groupBranchId, $this->accessibleBranchIds($merchantId), $merchantId);
         $this->assertSupplier((int) $group['supplier_id'], "groups.{$g}.supplier_id");
         $this->assertWarehouse($groupWarehouseId, $groupBranchId, "groups.{$g}.");
 
@@ -1527,10 +2058,358 @@ class PurchaseRequestService
 
     private function lock(int|PurchaseRequest $request): PurchaseRequest
     {
-        $this->requireMerchant();
+        $merchantId = $this->requireMerchant();
         $id = $request instanceof PurchaseRequest ? $request->getKey() : $request;
 
-        return PurchaseRequest::query()->lockForUpdate()->findOrFail($id);
+        $locked = PurchaseRequest::query()->lockForUpdate()->findOrFail($id);
+        $this->assertRequestAccessible($locked, $this->accessibleBranchIds($merchantId), $merchantId);
+
+        return $locked;
+    }
+
+    private function applyPendingMyApprovalFilter($query, int $merchantId): void
+    {
+        $query->where('status', PurchaseRequestStatus::Submitted->value);
+
+        $user = auth()->guard('merchant')->user() ?? auth()->user();
+        $currentUserId = $user?->id ? (int) $user->id : null;
+        $separateApprover = $this->settings->get()->separateApprover;
+
+        if ($separateApprover && $currentUserId !== null) {
+            $query->where(function ($q) use ($currentUserId) {
+                $q->where(fn ($c) => $c->whereNull('created_by')->orWhere('created_by', '!=', $currentUserId))
+                    ->where(fn ($s) => $s->whereNull('submitted_by')->orWhere('submitted_by', '!=', $currentUserId))
+                    ->where(fn ($u) => $u->whereNull('updated_by')->orWhere('updated_by', '!=', $currentUserId));
+            });
+        }
+
+        if ($currentUserId === null || ! $this->hasTable('purchase_approval_steps')) {
+            return;
+        }
+
+        if ($separateApprover) {
+            $query->whereNotExists(function ($q) use ($merchantId, $currentUserId) {
+                $q->selectRaw('1')
+                    ->from('purchase_approval_steps as pas_done')
+                    ->join('purchase_approval_steps as pas_pending', function ($join) {
+                        $join->on('pas_pending.approvable_type', '=', 'pas_done.approvable_type')
+                            ->on('pas_pending.approvable_id', '=', 'pas_done.approvable_id')
+                            ->on('pas_pending.cycle', '=', 'pas_done.cycle');
+                    })
+                    ->whereColumn('pas_done.approvable_id', 'purchase_requests.id')
+                    ->where('pas_done.merchant_id', $merchantId)
+                    ->where('pas_done.approvable_type', PurchaseApprovalRule::DOC_PURCHASE_REQUEST)
+                    ->where('pas_done.status', PurchaseApprovalStep::STATUS_APPROVED)
+                    ->where('pas_done.acted_by', $currentUserId)
+                    ->where('pas_pending.status', PurchaseApprovalStep::STATUS_PENDING);
+            });
+        }
+
+        if (! $this->isOwnerUser($user)) {
+            $userRoleIds = $this->userRoleIds($user);
+            $query->where(function ($q) use ($merchantId, $currentUserId, $userRoleIds) {
+                $q->whereNotExists(function ($noStep) use ($merchantId) {
+                    $noStep->selectRaw('1')
+                        ->from('purchase_approval_steps as pas')
+                        ->whereColumn('pas.approvable_id', 'purchase_requests.id')
+                        ->where('pas.merchant_id', $merchantId)
+                        ->where('pas.approvable_type', PurchaseApprovalRule::DOC_PURCHASE_REQUEST)
+                        ->where('pas.status', PurchaseApprovalStep::STATUS_PENDING);
+                })->orWhereExists(function ($eligible) use ($merchantId, $currentUserId, $userRoleIds) {
+                    $eligible->selectRaw('1')
+                        ->from('purchase_approval_steps as pas')
+                        ->whereColumn('pas.approvable_id', 'purchase_requests.id')
+                        ->where('pas.merchant_id', $merchantId)
+                        ->where('pas.approvable_type', PurchaseApprovalRule::DOC_PURCHASE_REQUEST)
+                        ->where('pas.status', PurchaseApprovalStep::STATUS_PENDING)
+                        ->where(function ($target) use ($currentUserId, $userRoleIds) {
+                            $target->where('pas.user_id', $currentUserId);
+                            if ($userRoleIds !== []) {
+                                $target->orWhereIn('pas.role_id', $userRoleIds);
+                            }
+                        });
+                });
+            });
+        }
+    }
+
+    private function hydrateListMetadata(Collection $rows, int $merchantId): void
+    {
+        if ($rows->isEmpty()) {
+            return;
+        }
+
+        $prIds = $rows->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
+
+        $progressByPr = DB::table('purchase_request_items')
+            ->where('merchant_id', $merchantId)
+            ->whereIn('purchase_request_id', $prIds)
+            ->groupBy('purchase_request_id')
+            ->selectRaw('purchase_request_id, COALESCE(SUM(base_quantity), 0) as total_base, COALESCE(SUM(ordered_base_quantity), 0) as ordered_base')
+            ->get()
+            ->keyBy('purchase_request_id');
+
+        $submittedIds = $rows
+            ->filter(fn (PurchaseRequest $pr) => $pr->status === PurchaseRequestStatus::Submitted)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->values()
+            ->all();
+
+        $hasStepsTable = $submittedIds !== [] && $this->hasTable('purchase_approval_steps');
+        $pendingSteps = $hasStepsTable
+            ? $this->approvals->getPendingStepsForDocuments(PurchaseApprovalRule::DOC_PURCHASE_REQUEST, $submittedIds)
+            : collect();
+
+        $user = auth()->guard('merchant')->user() ?? auth()->user();
+        $currentUserId = $user?->id ? (int) $user->id : null;
+        $isOwner = $this->isOwnerUser($user);
+        $userRoleIds = $isOwner ? [] : $this->userRoleIds($user);
+        $separateApprover = $this->settings->get()->separateApprover;
+
+        $alreadyApprovedKeys = collect();
+        if ($hasStepsTable && $separateApprover && $currentUserId !== null) {
+            $alreadyApprovedKeys = PurchaseApprovalStep::query()
+                ->where('approvable_type', PurchaseApprovalRule::DOC_PURCHASE_REQUEST)
+                ->whereIn('approvable_id', $submittedIds)
+                ->where('status', PurchaseApprovalStep::STATUS_APPROVED)
+                ->where('acted_by', $currentUserId)
+                ->get(['approvable_id', 'cycle'])
+                ->mapWithKeys(fn ($s) => ["{$s->approvable_id}:{$s->cycle}" => true]);
+        }
+
+        foreach ($rows as $row) {
+            $agg = $progressByPr->get($row->id);
+            $orderedPercentage = 0;
+            if ($agg) {
+                $totalBase = Numeric::string($agg->total_base, '0');
+                $orderedBase = Numeric::string($agg->ordered_base, '0');
+                if (bccomp($totalBase, '0', 4) > 0) {
+                    $pct = Numeric::roundHalfUp(bcdiv(bcmul($orderedBase, '100', 4), $totalBase, 2), 0);
+                    $orderedPercentage = min(100, max(0, (int) $pct));
+                }
+            }
+            $row->setAttribute('ordered_percentage', $orderedPercentage);
+
+            if ($row->status !== PurchaseRequestStatus::Submitted) {
+                $row->setAttribute('current_approval_step', null);
+                $row->setAttribute('can_current_user_approve', null);
+
+                continue;
+            }
+
+            /** @var ?PurchaseApprovalStep $step */
+            $step = $pendingSteps->get($row->id);
+            $row->setAttribute('current_approval_step', $step ? [
+                'id' => $step->id,
+                'cycle' => $step->cycle,
+                'level' => $step->level,
+                'label' => $step->label,
+                'role_id' => $step->role_id,
+                'role_name' => $step->role_name,
+                'user_id' => $step->user_id,
+                'user_name' => $step->assignedUser?->name,
+            ] : null);
+
+            $isMaker = $separateApprover && $currentUserId !== null && in_array(
+                $currentUserId,
+                array_map('intval', array_filter([$row->created_by, $row->submitted_by, $row->updated_by])),
+                true,
+            );
+
+            if ($isMaker) {
+                $row->setAttribute('can_current_user_approve', false);
+
+                continue;
+            }
+
+            if (! $step) {
+                $row->setAttribute('can_current_user_approve', $currentUserId !== null);
+
+                continue;
+            }
+
+            if ($separateApprover && $currentUserId !== null && $alreadyApprovedKeys->has("{$row->id}:{$step->cycle}")) {
+                $row->setAttribute('can_current_user_approve', false);
+
+                continue;
+            }
+
+            $canAct = $isOwner
+                || ($step->user_id !== null && (int) $step->user_id === $currentUserId)
+                || ($step->role_id !== null && in_array((int) $step->role_id, $userRoleIds, true));
+
+            $row->setAttribute('can_current_user_approve', $canAct);
+        }
+    }
+
+    /**
+     * @return array<int, int>|null null = akses semua cabang
+     */
+    private function accessibleBranchIds(int $merchantId): ?array
+    {
+        $user = auth()->guard('merchant')->user() ?? auth()->user();
+        if (! $user) {
+            return null;
+        }
+
+        if ($this->isOwnerUser($user) || (bool) ($user->is_all_branches ?? false)) {
+            return null;
+        }
+
+        if (! $this->hasTable('user_branches')) {
+            return null;
+        }
+
+        return DB::table('user_branches')
+            ->where('merchant_id', $merchantId)
+            ->where('user_id', $user->id)
+            ->pluck('branch_id')
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    private function applyBranchScope($query, ?array $accessibleBranchIds, int $merchantId, string $prAlias = 'purchase_requests'): void
+    {
+        if ($accessibleBranchIds === null) {
+            return;
+        }
+
+        if ($accessibleBranchIds === []) {
+            $query->whereRaw('1 = 0');
+
+            return;
+        }
+
+        $query->where(function ($scope) use ($accessibleBranchIds, $merchantId, $prAlias) {
+            $scope->whereIn("{$prAlias}.branch_id", $accessibleBranchIds)
+                ->orWhere(function ($whScope) use ($accessibleBranchIds, $merchantId, $prAlias) {
+                    $whScope->whereNull("{$prAlias}.branch_id")
+                        ->whereExists(function ($bw) use ($accessibleBranchIds, $merchantId, $prAlias) {
+                            $bw->selectRaw('1')
+                                ->from('branch_warehouses as bw')
+                                ->whereColumn('bw.warehouse_id', "{$prAlias}.warehouse_id")
+                                ->where('bw.merchant_id', $merchantId)
+                                ->where('bw.is_active', true)
+                                ->whereIn('bw.branch_id', $accessibleBranchIds);
+                        });
+                });
+        });
+    }
+
+    private function assertRequestAccessible(PurchaseRequest $request, ?array $accessibleBranchIds, int $merchantId): void
+    {
+        if ($accessibleBranchIds === null) {
+            return;
+        }
+
+        if ($accessibleBranchIds === []) {
+            abort(403, 'Anda tidak memiliki akses ke cabang pada Purchase Request ini.');
+        }
+
+        if ($request->branch_id !== null) {
+            abort_unless(
+                in_array((int) $request->branch_id, $accessibleBranchIds, true),
+                403,
+                'Anda tidak memiliki akses ke Purchase Request cabang lain.',
+            );
+
+            return;
+        }
+
+        $allowedViaWarehouse = DB::table('branch_warehouses')
+            ->where('merchant_id', $merchantId)
+            ->where('warehouse_id', (int) $request->warehouse_id)
+            ->where('is_active', true)
+            ->whereIn('branch_id', $accessibleBranchIds)
+            ->exists();
+
+        abort_unless($allowedViaWarehouse, 403, 'Anda tidak memiliki akses ke Purchase Request gudang lain.');
+    }
+
+    private function assertLocationAccessible(int $warehouseId, ?int $branchId, ?array $accessibleBranchIds, int $merchantId): void
+    {
+        if ($accessibleBranchIds === null) {
+            return;
+        }
+
+        if ($accessibleBranchIds === []) {
+            abort(403, 'Anda tidak memiliki akses ke cabang/gudang ini.');
+        }
+
+        if ($branchId !== null) {
+            abort_unless(
+                in_array($branchId, $accessibleBranchIds, true),
+                403,
+                'Anda tidak memiliki akses ke cabang ini.',
+            );
+        }
+
+        $allowedWarehouse = DB::table('branch_warehouses')
+            ->where('merchant_id', $merchantId)
+            ->where('warehouse_id', $warehouseId)
+            ->where('is_active', true)
+            ->whereIn('branch_id', $accessibleBranchIds)
+            ->exists();
+
+        abort_unless($allowedWarehouse, 403, 'Anda tidak memiliki akses ke gudang ini.');
+    }
+
+    private function isOwnerUser(mixed $user): bool
+    {
+        if (! $user) {
+            return false;
+        }
+
+        if ((bool) ($user->is_owner ?? false)) {
+            return true;
+        }
+
+        if ($this->hasTable('roles') && $this->hasTable('model_has_roles') && method_exists($user, 'hasRole')) {
+            return (bool) $user->hasRole('owner');
+        }
+
+        return false;
+    }
+
+    /** @return list<int> */
+    private function userRoleIds(mixed $user): array
+    {
+        if (! $user || ! $this->hasTable('roles') || ! $this->hasTable('model_has_roles') || ! method_exists($user, 'roles')) {
+            return [];
+        }
+
+        return $user->roles()
+            ->pluck('roles.id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    }
+
+    private function escapeLike(string $value): string
+    {
+        return str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $value);
+    }
+
+    private function hasColumn(string $table, string $column): bool
+    {
+        if (DB::getDriverName() === 'sqlite' && DB::connection()->getDatabaseName() === ':memory:') {
+            return Schema::hasColumn($table, $column);
+        }
+
+        $key = "{$table}.{$column}";
+
+        return self::$columnCache[$key] ??= Schema::hasColumn($table, $column);
+    }
+
+    private function hasTable(string $table): bool
+    {
+        if (DB::getDriverName() === 'sqlite' && DB::connection()->getDatabaseName() === ':memory:') {
+            return Schema::hasTable($table);
+        }
+
+        return self::$tableCache[$table] ??= Schema::hasTable($table);
     }
 
     /**
@@ -1593,7 +2472,7 @@ class PurchaseRequestService
     }
 
     /**
-     * @param list<int> $variantIds
+     * @param  list<int>  $variantIds
      */
     private function assertItemsAllowedByScope(array $variantIds, ?int $warehouseId, ?int $branchId): void
     {
@@ -1635,6 +2514,18 @@ class PurchaseRequestService
                 'Terdapat produk jual yang tidak terdaftar pada katalog cabang sesuai kebijakan cakupan produk PR merchant.'
             );
         }
+    }
+
+    /** @return array<int, string> */
+    private function aggregateBaseByVariantForStockRequest(PurchaseRequest $request): array
+    {
+        $map = [];
+        foreach ($request->items as $item) {
+            $vid = (int) $item->product_variant_id;
+            $map[$vid] = bcadd($map[$vid] ?? '0', (string) $item->base_quantity, 4);
+        }
+
+        return $map;
     }
 
     private function requireMerchant(): int

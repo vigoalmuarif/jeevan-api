@@ -37,6 +37,11 @@ class UpdateBranchPosSettingRequest extends FormRequest
             'delivery_channels.*.code' => ['required', 'string', 'max:40', 'regex:/^[a-z0-9_-]+$/i'],
             'delivery_channels.*.name' => ['required', 'string', 'max:60'],
             'delivery_channels.*.price_list_id' => ['nullable', 'integer', 'min:1'],
+            'discount_policy' => ['nullable', 'array'],
+            'discount_policy.allow_manual_ad_hoc_discount' => ['nullable', 'boolean'],
+            'discount_policy.max_cashier_discount_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
+            'discount_policy.max_cashier_discount_amount' => ['nullable', 'numeric', 'min:0', 'max:999999999999'],
+            'discount_policy.require_reason_for_manual_discount' => ['nullable', 'boolean'],
             'extra_config' => ['nullable', 'array'],
         ];
     }

@@ -9,18 +9,19 @@ use Modules\Core\Helpers\MerchantContext;
 use Modules\Merchant\Models\Merchant;
 use Modules\Operational\Models\Branch;
 use Modules\Operational\Models\Region;
-use Modules\Operational\Models\Warehouse;
 use Modules\Operational\Services\BranchDetailService;
 use Modules\Operational\Services\BranchService;
-use Modules\Operational\Services\WarehouseService;
 use Modules\User\Models\User;
 use Tests\TestCase;
 
 class BranchDetailServiceTest extends TestCase
 {
     private Merchant $merchant;
+
     private Region $region;
+
     private Branch $branch;
+
     private BranchDetailService $detailService;
 
     protected function setUp(): void
@@ -88,6 +89,9 @@ class BranchDetailServiceTest extends TestCase
         $this->assertEquals('Footer Test', $operational['receipt_footer']);
         $this->assertEquals('DKI Jakarta', $operational['region']['name']);
         $this->assertNotNull($operational['main_warehouse']);
+        $this->assertTrue($operational['main_warehouse']['is_system_outlet']);
+        $this->assertSame('outlet', $operational['pos_stock_source']);
+        $this->assertSame(0, $operational['physical_warehouses_count']);
     }
 
     public function test_get_resources_returns_warehouses_and_users(): void
@@ -119,11 +123,12 @@ class BranchDetailServiceTest extends TestCase
         $this->assertArrayHasKey('users', $resources);
         $this->assertArrayHasKey('warehouses', $resources);
 
-        // Validasi Gudang
+        // Validasi Gudang / Lokasi Stok
         $this->assertNotEmpty($resources['warehouses']);
         $wh = $resources['warehouses'][0];
         $this->assertTrue($wh['is_primary']);
         $this->assertTrue($wh['is_active']);
+        $this->assertTrue($wh['is_system_outlet']);
 
         // Validasi User
         $this->assertCount(1, $resources['users']);
@@ -213,6 +218,7 @@ class BranchDetailServiceTest extends TestCase
             $table->string('slug');
             $table->string('code');
             $table->enum('type', ['storage', 'distribution_center'])->default('storage');
+            $table->boolean('is_system_outlet')->default(false);
             $table->text('address')->nullable();
             $table->string('phone')->nullable();
             $table->boolean('is_active')->default(true);

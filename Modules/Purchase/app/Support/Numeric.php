@@ -43,4 +43,16 @@ final class Numeric
 
         throw new PurchaseRuleException('Nilai angka tidak valid.');
     }
+
+    public static function roundHalfUp(mixed $value, int $scale = 2): string
+    {
+        $scale = max(0, $scale);
+        $normalized = self::string($value, '0');
+        $workScale = $scale + 6;
+        $half = $scale === 0 ? '0.5' : '0.'.str_repeat('0', $scale).'5';
+
+        return bccomp($normalized, '0', $workScale) >= 0
+            ? bcadd($normalized, $half, $scale)
+            : bcsub($normalized, $half, $scale);
+    }
 }

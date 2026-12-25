@@ -19,10 +19,12 @@ class InvoiceableGoodsReceiptResource extends JsonResource
             'receipt_date',
             'delivery_note_number',
             'warehouse_name',
+            'is_tax_inclusive',
             'items_subtotal',
             'discount_amount',
             'tax_amount',
             'grand_total',
+            'items',
         ]);
     }
 }

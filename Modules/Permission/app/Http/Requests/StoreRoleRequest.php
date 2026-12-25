@@ -20,24 +20,30 @@ class StoreRoleRequest extends FormRequest
                 'required',
                 'string',
                 'max:100',
-                // Unik per merchant
-                Rule::unique('roles')
+                'regex:/^[a-z0-9_\-]+$/',
+                Rule::notIn(['owner']),
+                Rule::unique('roles', 'name')
                     ->where('merchant_id', MerchantContext::id())
                     ->where('guard_name', 'merchant'),
             ],
             'display_name' => 'required|string|max:100',
             'description' => 'nullable|string|max:255',
             'permissions' => 'nullable|array',
-            'permissions.*' => 'string|exists:permissions,name',
+            'permissions.*' => [
+                'string',
+                Rule::exists('permissions', 'name')->where('guard_name', 'merchant'),
+            ],
         ];
     }
 
     public function messages(): array
     {
         return [
-            'name.required' => 'Nama wajib diisi',
-            'name.unique' => 'Nama sudah digunakan',
-            'display_name.required' => 'Nama tampilan wajib diisi',
+            'name.required' => 'Kode role wajib diisi.',
+            'name.regex' => 'Kode role hanya boleh huruf kecil, angka, tanda hubung (-), atau garis bawah (_).',
+            'name.not_in' => 'Kode role "owner" dicadangkan oleh sistem.',
+            'name.unique' => 'Kode role sudah digunakan.',
+            'display_name.required' => 'Nama tampilan role wajib diisi.',
         ];
     }
 }

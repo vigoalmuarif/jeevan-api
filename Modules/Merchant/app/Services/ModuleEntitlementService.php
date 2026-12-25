@@ -7,11 +7,14 @@ use Illuminate\Support\Facades\DB;
 use Modules\Core\Abstracts\BaseService;
 use Modules\Merchant\Models\Merchant;
 use Modules\Merchant\Models\Module;
+use Modules\Merchant\Models\Subscription;
 
 class ModuleEntitlementService extends BaseService
 {
     public const CACHE_PREFIX = 'merchant:';
+
     public const CACHE_SUFFIX = ':entitlements';
+
     public const CACHE_TTL = 3600;
 
     /**
@@ -26,7 +29,7 @@ class ModuleEntitlementService extends BaseService
     public function getEntitledModuleCodes(Merchant|int $merchant): array
     {
         $merchantId = $merchant instanceof Merchant ? $merchant->id : (int) $merchant;
-        $cacheKey = self::CACHE_PREFIX . $merchantId . self::CACHE_SUFFIX;
+        $cacheKey = self::CACHE_PREFIX.$merchantId.self::CACHE_SUFFIX;
 
         return Cache::remember($cacheKey, self::CACHE_TTL, function () use ($merchantId) {
             return $this->resolveEntitledModuleCodes($merchantId);
@@ -49,7 +52,7 @@ class ModuleEntitlementService extends BaseService
     public function clearCache(Merchant|int $merchant): void
     {
         $merchantId = $merchant instanceof Merchant ? $merchant->id : (int) $merchant;
-        Cache::forget(self::CACHE_PREFIX . $merchantId . self::CACHE_SUFFIX);
+        Cache::forget(self::CACHE_PREFIX.$merchantId.self::CACHE_SUFFIX);
     }
 
     /**
@@ -82,13 +85,14 @@ class ModuleEntitlementService extends BaseService
             $overrides[$mm->module_id] = (bool) $mm->is_active;
         }
 
-        // 3. Active/trial subscription's plan_modules
+        // 3. Active/trial/past_due subscription's plan_modules (honors grace period)
+        $graceCutoff = now()->subDays(Subscription::GRACE_PERIOD_DAYS);
         $activeSubscription = DB::table('subscriptions')
             ->where('merchant_id', $merchantId)
-            ->whereIn('status', ['active', 'trial'])
-            ->where(function ($query) {
+            ->whereIn('status', ['active', 'trial', 'past_due'])
+            ->where(function ($query) use ($graceCutoff) {
                 $query->whereNull('current_period_end')
-                      ->orWhere('current_period_end', '>', now());
+                    ->orWhere('current_period_end', '>', $graceCutoff);
             })
             ->latest('id')
             ->first();
@@ -110,6 +114,7 @@ class ModuleEntitlementService extends BaseService
                 if ($overrides[$moduleId] === true) {
                     $entitledCodes[] = $code;
                 }
+
                 continue;
             }
 
@@ -122,4 +127,3 @@ class ModuleEntitlementService extends BaseService
         return array_values(array_unique($entitledCodes));
     }
 }
-

@@ -1,9 +1,12 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Purchase\Providers;
 
+use Modules\Purchase\Contracts\PurchaseOrderRequestLinkResolver;
+use Modules\Purchase\Services\NullPurchaseOrderRequestLinkResolver;
 use Nwidart\Modules\Support\ModuleServiceProvider;
-use Illuminate\Console\Scheduling\Schedule;
 
 class PurchaseServiceProvider extends ModuleServiceProvider
 {
@@ -34,10 +37,20 @@ class PurchaseServiceProvider extends ModuleServiceProvider
         RouteServiceProvider::class,
     ];
 
+    public function register(): void
+    {
+        parent::register();
+
+        $this->app->bindIf(
+            PurchaseOrderRequestLinkResolver::class,
+            NullPurchaseOrderRequestLinkResolver::class,
+        );
+    }
+
     /**
      * Define module schedules.
-     * 
-     * @param $schedule
+     *
+     * @param  $schedule
      */
     // protected function configureSchedules(Schedule $schedule): void
     // {

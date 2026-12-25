@@ -7,27 +7,37 @@ Route::middleware([
     'resolve.merchant',
     'merchant.active',
     'auth:merchant',
-    'resolve.branch',
-])->prefix('api')->group(function () {
+])->prefix('users')->group(function () {
+    Route::get('options/roles', [UserController::class, 'roleOptions'])
+        ->middleware('role_or_permission:owner|core.user.view|core.user.create|core.user.update');
 
-    Route::middleware('can:user.view')->group(function () {
-        Route::get('users',         [UserController::class, 'index']);
-        Route::get('users/{user}',  [UserController::class, 'show']);
-    });
+    Route::get('/', [UserController::class, 'index'])
+        ->middleware('role_or_permission:owner|core.user.view');
 
-    Route::post('users',
-        [UserController::class, 'store']
-    )->middleware('can:user.create');
+    Route::get('/{user}', [UserController::class, 'show'])
+        ->whereNumber('user')
+        ->middleware('role_or_permission:owner|core.user.view');
 
-    Route::put('users/{user}',
-        [UserController::class, 'update']
-    )->middleware('can:user.update');
+    Route::post('/', [UserController::class, 'store'])
+        ->middleware('role_or_permission:owner|core.user.create');
 
-    Route::delete('users/{user}',
-        [UserController::class, 'destroy']
-    )->middleware('can:user.delete');
+    Route::put('/{user}', [UserController::class, 'update'])
+        ->whereNumber('user')
+        ->middleware('role_or_permission:owner|core.user.update');
 
-    Route::post('users/{user}/reset-password',
-        [UserController::class, 'resetPassword']
-    )->middleware('can:user.update');
+    Route::patch('/{user}', [UserController::class, 'update'])
+        ->whereNumber('user')
+        ->middleware('role_or_permission:owner|core.user.update');
+
+    Route::delete('/{user}', [UserController::class, 'destroy'])
+        ->whereNumber('user')
+        ->middleware('role_or_permission:owner|core.user.delete');
+
+    Route::post('/{user}/reset-password', [UserController::class, 'resetPassword'])
+        ->whereNumber('user')
+        ->middleware('role_or_permission:owner|core.user.update');
+
+    Route::patch('/{user}/pos-pin', [UserController::class, 'updatePosPin'])
+        ->whereNumber('user')
+        ->middleware('role_or_permission:owner|core.user.update');
 });

@@ -22,25 +22,25 @@ class PurchaseReturnResource extends JsonResource
             'refund_amount' => $this->refund_amount,
             'reason_code' => $this->reason_code?->value ?? $this->reason_code,
             'supplier_id' => $this->supplier_id,
-            'supplier' => $this->supplier ? [
+            'supplier' => $this->whenLoaded('supplier', fn () => $this->supplier ? [
                 'id' => $this->supplier->id,
                 'name' => $this->supplier->name,
                 'code' => $this->supplier->code,
                 'phone' => $this->supplier->phone,
-            ] : null,
+            ] : null),
             'warehouse_id' => $this->warehouse_id,
-            'warehouse_name' => $this->warehouse?->name,
+            'warehouse_name' => $this->whenLoaded('warehouse', fn () => $this->warehouse?->name),
             'branch_id' => $this->branch_id,
-            'branch_name' => $this->branch?->name,
+            'branch_name' => $this->whenLoaded('branch', fn () => $this->branch?->name),
             'goods_receipt_id' => $this->goods_receipt_id,
-            'goods_receipt' => $this->goodsReceipt ? [
+            'goods_receipt' => $this->whenLoaded('goodsReceipt', fn () => $this->goodsReceipt ? [
                 'id' => $this->goodsReceipt->id,
                 'document_number' => $this->goodsReceipt->document_number,
                 'receipt_date' => $this->goodsReceipt->receipt_date?->toDateString(),
                 'created_at' => $this->goodsReceipt->created_at,
-            ] : null,
+            ] : null),
             'purchase_invoice_id' => $this->purchase_invoice_id,
-            'purchase_invoice_number' => $this->purchaseInvoice?->document_number,
+            'purchase_invoice_number' => $this->whenLoaded('purchaseInvoice', fn () => $this->purchaseInvoice?->document_number),
             'purchase_payment_id' => $this->purchase_payment_id,
             'subtotal' => $this->subtotal,
             'tax_amount' => $this->tax_amount,
@@ -51,7 +51,7 @@ class PurchaseReturnResource extends JsonResource
             'void_reason' => $this->void_reason,
             'created_at' => $this->created_at,
             'updated_at' => $this->updated_at,
-            'items' => collect($this->items ?? [])->map(fn ($item) => [
+            'items' => $this->whenLoaded('items', fn () => $this->items->map(fn ($item) => [
                 'id' => $item->id,
                 'goods_receipt_item_id' => $item->goods_receipt_item_id,
                 'product_variant_id' => $item->product_variant_id,
@@ -71,8 +71,7 @@ class PurchaseReturnResource extends JsonResource
                 'subtotal' => $item->subtotal,
                 'line_total' => $item->line_total,
                 'reason' => $item->reason,
-            ]),
+            ])),
         ];
     }
 }
-

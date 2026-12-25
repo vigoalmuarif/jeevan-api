@@ -7,6 +7,7 @@ namespace Modules\Sales\Services;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Inventory\Enums\MutationType;
@@ -134,15 +135,20 @@ class SalesReturnService
 
         $limit = min(max((int) ($filters['limit'] ?? 20), 1), 50);
 
+        $with = [
+            'branch:id,name',
+            'warehouse:id,name',
+            'customer:id,code,name,phone',
+            'items.product:id,track_stock',
+        ];
+        if (Schema::hasTable('sales_transaction_item_components')) {
+            $with[] = 'items.components.product:id,track_stock';
+        }
+
         $query = SalesTransaction::query()
             ->where('merchant_id', $merchantId)
             ->where('status', SalesTransactionStatus::Completed->value)
-            ->with([
-                'branch:id,name',
-                'warehouse:id,name',
-                'customer:id,code,name,phone',
-                'items.product:id,track_stock',
-            ]);
+            ->with($with);
 
         if (! empty($filters['branch_id'])) {
             $query->where('branch_id', (int) $filters['branch_id']);
@@ -179,8 +185,9 @@ class SalesReturnService
         $result = [];
 
         foreach ($transactions as $tx) {
+            $hasPreAllocatedOrderDiscount = $tx->items->sum(fn (SalesTransactionItem $i) => (float) ($i->order_discount_allocated ?? 0)) > 0.0001;
             $netItemsTotal = (float) $tx->items->sum(fn (SalesTransactionItem $i) => (float) $i->total);
-            $orderDiscountRatio = $netItemsTotal > 0 && (float) $tx->discount_amount > 0
+            $orderDiscountRatio = (! $hasPreAllocatedOrderDiscount && $netItemsTotal > 0 && (float) $tx->discount_amount > 0)
                 ? min(1.0, max(0.0, ((float) $tx->grand_total) / $netItemsTotal))
                 : 1.0;
 
@@ -198,6 +205,11 @@ class SalesReturnService
                     ? round(((float) $item->total * $orderDiscountRatio) / $origQty, 2)
                     : round((float) $item->unit_price, 2);
 
+                $hasComponents = $item->relationLoaded('components') && $item->components->isNotEmpty();
+                $trackStock = $hasComponents
+                    ? $item->components->contains(fn ($c) => $c->product ? (bool) $c->product->track_stock : true)
+                    : ($item->product ? (bool) $item->product->track_stock : true);
+
                 $items[] = [
                     'sales_transaction_item_id' => (int) $item->id,
                     'product_id' => (int) $item->product_id,
@@ -213,7 +225,7 @@ class SalesReturnService
                     'remaining_quantity' => $remainingQty,
                     'unit_price' => round((float) $item->unit_price, 2),
                     'refundable_unit_amount' => $netPerUnit,
-                    'track_stock' => $item->product ? (bool) $item->product->track_stock : true,
+                    'track_stock' => $trackStock,
                 ];
             }
 
@@ -266,11 +278,39 @@ class SalesReturnService
         }
 
         return DB::transaction(function () use ($merchantId, $userId, $returnType, $refundMethod, $data) {
+            $txWith = ['items.product:id,track_stock'];
+            if (Schema::hasTable('sales_transaction_item_components')) {
+                $txWith[] = 'items.components.product:id,track_stock';
+            }
+
             $tx = SalesTransaction::query()
                 ->where('merchant_id', $merchantId)
-                ->with(['items.product:id,track_stock'])
+                ->with($txWith)
                 ->lockForUpdate()
                 ->findOrFail((int) $data['sales_transaction_id']);
+
+            // Batch-check komponen paket yang memakai resep aktif (tidak di-restock sebagai barang jadi)
+            $recipeVariantMap = [];
+            if (Schema::hasTable('sales_transaction_item_components') && Schema::hasTable('product_recipes')) {
+                $allCompVarIds = $tx->items
+                    ->flatMap(fn (SalesTransactionItem $it) => $it->relationLoaded('components') ? $it->components->pluck('product_variant_id') : collect())
+                    ->map(fn ($id) => (int) $id)
+                    ->unique()
+                    ->values()
+                    ->all();
+                if (! empty($allCompVarIds)) {
+                    $recIds = DB::table('product_recipes')
+                        ->where('merchant_id', $merchantId)
+                        ->whereIn('product_variant_id', $allCompVarIds)
+                        ->where('is_active', true)
+                        ->whereNull('deleted_at')
+                        ->pluck('product_variant_id')
+                        ->all();
+                    foreach ($recIds as $rid) {
+                        $recipeVariantMap[(int) $rid] = true;
+                    }
+                }
+            }
 
             if ($tx->status !== SalesTransactionStatus::Completed) {
                 throw ValidationException::withMessages([
@@ -292,8 +332,9 @@ class SalesReturnService
                 ->selectRaw('sales_return_items.sales_transaction_item_id, COALESCE(SUM(sales_return_items.quantity), 0) as returned_qty')
                 ->pluck('returned_qty', 'sales_transaction_item_id');
 
+            $hasPreAllocatedOrderDiscount = $tx->items->sum(fn (SalesTransactionItem $i) => (float) ($i->order_discount_allocated ?? 0)) > 0.0001;
             $netItemsTotal = (float) $tx->items->sum(fn (SalesTransactionItem $i) => (float) $i->total);
-            $orderDiscountRatio = $netItemsTotal > 0 && (float) $tx->discount_amount > 0
+            $orderDiscountRatio = (! $hasPreAllocatedOrderDiscount && $netItemsTotal > 0 && (float) $tx->discount_amount > 0)
                 ? min(1.0, max(0.0, ((float) $tx->grand_total) / $netItemsTotal))
                 : 1.0;
 
@@ -349,22 +390,51 @@ class SalesReturnService
                 $ratio = $origQty > 0 ? ($qty / $origQty) : 0.0;
                 $baseQty = round($qty * (float) $origItem->conversion_value, 4);
                 $lineSubtotal = round((float) $origItem->subtotal * $ratio, 2);
-                $lineDiscount = round((float) $origItem->discount_amount * $ratio, 2);
+                $lineDiscount = round(((float) $origItem->discount_amount + (float) ($origItem->order_discount_allocated ?? 0)) * $ratio, 2);
                 $lineTax = round((float) $origItem->tax_amount * $ratio, 2);
                 $lineRefund = round(((float) $origItem->total * $orderDiscountRatio) * $ratio, 2);
                 $unitCost = round((float) $origItem->unit_cost, 4);
                 $lineCogs = round($baseQty * $unitCost, 2);
 
                 $restock = array_key_exists('restock', $row) ? (bool) $row['restock'] : true;
-                $trackStock = $origItem->product ? (bool) $origItem->product->track_stock : true;
+                $hasComponents = $origItem->relationLoaded('components') && $origItem->components->isNotEmpty();
+                $componentRestocks = [];
+                if ($hasComponents) {
+                    $compCogsSum = 0.0;
+                    foreach ($origItem->components as $comp) {
+                        $compTrackStock = $comp->product ? (bool) $comp->product->track_stock : true;
+                        $compVarId = (int) $comp->product_variant_id;
+                        if (! $compTrackStock || isset($recipeVariantMap[$compVarId])) {
+                            continue;
+                        }
+                        $compBaseQty = round((float) $comp->base_quantity * $ratio, 4);
+                        if ($compBaseQty <= 0) {
+                            continue;
+                        }
+                        $compUnitCost = round((float) $comp->unit_cost, 4);
+                        $compCogs = round($compBaseQty * $compUnitCost, 2);
+                        $compCogsSum = round($compCogsSum + $compCogs, 2);
+                        $componentRestocks[] = [
+                            'product_variant_id' => $compVarId,
+                            'base_quantity' => $compBaseQty,
+                            'unit_cost' => $compUnitCost,
+                        ];
+                    }
+                    $trackStock = ! empty($componentRestocks);
+                    if ($restock && $trackStock) {
+                        $totalCogsReversed += $compCogsSum;
+                    }
+                } else {
+                    $trackStock = $origItem->product ? (bool) $origItem->product->track_stock : true;
+                    if ($restock && $trackStock) {
+                        $totalCogsReversed += $lineCogs;
+                    }
+                }
 
                 $totalSubtotal += $lineSubtotal;
                 $totalDiscount += $lineDiscount;
                 $totalTax += $lineTax;
                 $totalRefund += $lineRefund;
-                if ($restock && $trackStock) {
-                    $totalCogsReversed += $lineCogs;
-                }
 
                 $preparedLines[] = [
                     'sales_transaction_item_id' => $txItemId,
@@ -388,6 +458,7 @@ class SalesReturnService
                     'total_refund' => $lineRefund,
                     'restock' => $restock,
                     'track_stock' => $trackStock,
+                    'component_restocks' => $componentRestocks,
                     'notes' => isset($row['notes']) && trim((string) $row['notes']) !== '' ? trim((string) $row['notes']) : null,
                 ];
             }
@@ -543,7 +614,21 @@ class SalesReturnService
             // product_variant_id ASC, lalu 'in' (priority 0) sebelum 'out' (priority 1) agar aman dari deadlock & stok sementara.
             $stockOps = [];
             foreach ($preparedLines as $idx => $line) {
-                if ($line['restock'] && $line['track_stock']) {
+                if (! $line['restock'] || ! $line['track_stock']) {
+                    continue;
+                }
+                if (! empty($line['component_restocks'])) {
+                    foreach ($line['component_restocks'] as $cIdx => $compOp) {
+                        $stockOps[] = [
+                            'variant_id' => (int) $compOp['product_variant_id'],
+                            'priority' => 0,
+                            'kind' => 'restock_component',
+                            'index' => $idx * 1000 + $cIdx,
+                            'base_quantity' => (float) $compOp['base_quantity'],
+                            'unit_cost' => (float) $compOp['unit_cost'],
+                        ];
+                    }
+                } else {
                     $stockOps[] = [
                         'variant_id' => (int) $line['product_variant_id'],
                         'priority' => 0,
@@ -567,7 +652,20 @@ class SalesReturnService
 
             $totalCogsExchange = 0.0;
             foreach ($stockOps as $op) {
-                if ($op['kind'] === 'restock') {
+                if ($op['kind'] === 'restock_component') {
+                    $this->stockService->recordMutation(
+                        warehouseId: (int) $tx->warehouse_id,
+                        productVariantId: (int) $op['variant_id'],
+                        baseQuantity: (float) $op['base_quantity'],
+                        mutationType: MutationType::SalesReturn->value,
+                        incomingUnitCost: (float) $op['unit_cost'],
+                        referenceType: 'sales_return',
+                        referenceId: (int) $salesReturn->id,
+                        referenceNumber: $returnNumber,
+                        notes: 'Retur komponen paket '.$returnNumber.' (Ref: '.$tx->transaction_number.')',
+                        mutatedAt: $now,
+                    );
+                } elseif ($op['kind'] === 'restock') {
                     $line = $preparedLines[$op['index']];
                     $this->stockService->recordMutation(
                         warehouseId: (int) $tx->warehouse_id,
@@ -710,17 +808,31 @@ class SalesReturnService
                     ];
                 }
             }
-            foreach ($salesReturn->items as $item) {
-                $trackStock = $item->product ? (bool) $item->product->track_stock : true;
-                if ($item->restock && $trackStock) {
-                    $ops[] = [
-                        'variant_id' => (int) $item->product_variant_id,
-                        'priority' => 1,
-                        'kind' => 'restock_reverse',
-                        'id' => (int) $item->id,
-                        'model' => $item,
-                    ];
+
+            // Reversal mutasi SalesReturn aktual (mencakup produk reguler maupun komponen paket/combo yang di-restock).
+            $restockMutations = DB::table('stock_mutations')
+                ->where('merchant_id', $merchantId)
+                ->where('reference_type', 'sales_return')
+                ->where('reference_id', (int) $salesReturn->id)
+                ->where('mutation_type', MutationType::SalesReturn->value)
+                ->orderBy('product_variant_id')
+                ->orderBy('id')
+                ->get(['id', 'warehouse_id', 'product_variant_id', 'quantity', 'unit_cost']);
+
+            foreach ($restockMutations as $rm) {
+                $qtyToReverse = round(abs((float) $rm->quantity), 4);
+                if ($qtyToReverse <= 0) {
+                    continue;
                 }
+                $ops[] = [
+                    'variant_id' => (int) $rm->product_variant_id,
+                    'priority' => 1,
+                    'kind' => 'restock_reverse',
+                    'id' => (int) $rm->id,
+                    'warehouse_id' => (int) $rm->warehouse_id,
+                    'base_quantity' => $qtyToReverse,
+                    'unit_cost' => (float) $rm->unit_cost,
+                ];
             }
 
             usort($ops, fn (array $a, array $b) => [$a['variant_id'], $a['priority'], $a['id']] <=> [$b['variant_id'], $b['priority'], $b['id']]);
@@ -742,12 +854,10 @@ class SalesReturnService
                         mutatedAt: $now,
                     );
                 } else {
-                    /** @var SalesReturnItem $item */
-                    $item = $op['model'];
                     $this->stockService->recordMutation(
-                        warehouseId: (int) $salesReturn->warehouse_id,
-                        productVariantId: (int) $item->product_variant_id,
-                        baseQuantity: -1 * (float) $item->base_quantity,
+                        warehouseId: (int) $op['warehouse_id'],
+                        productVariantId: (int) $op['variant_id'],
+                        baseQuantity: -1 * (float) $op['base_quantity'],
                         mutationType: MutationType::SalesReturnVoid->value,
                         incomingUnitCost: null,
                         referenceType: 'sales_return',
@@ -755,7 +865,7 @@ class SalesReturnService
                         referenceNumber: $salesReturn->return_number,
                         notes: 'Void retur penjualan: '.trim($reason),
                         mutatedAt: $now,
-                        reversedUnitCost: (float) $item->unit_cost,
+                        reversedUnitCost: (float) $op['unit_cost'],
                     );
                 }
             }

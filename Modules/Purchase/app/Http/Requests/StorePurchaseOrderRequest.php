@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Purchase\Http\Requests;
 
 use Illuminate\Foundation\Http\FormRequest;
@@ -44,7 +46,7 @@ class StorePurchaseOrderRequest extends FormRequest
             'notes' => ['nullable', 'string', 'max:5000'],
             'items' => ['required', 'array', 'min:1'],
             'items.*.id' => ['nullable', 'integer', 'min:1'],
-            'items.*.product_variant_id' => ['required', 'integer', 'min:1'],
+            'items.*.product_variant_id' => ['required', 'integer', 'min:1', 'distinct'],
             'items.*.unit_id' => ['required', 'integer', 'min:1'],
             'items.*.unit_quantity' => ['required', 'numeric', 'gt:0', 'max:999999999999'],
             'items.*.unit_price' => ['required', 'numeric', 'min:0', 'max:999999999999'],

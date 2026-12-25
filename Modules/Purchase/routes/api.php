@@ -22,6 +22,8 @@ Route::middleware([
 ])->prefix('goods-receipts')->name('goods-receipts.')->group(function () {
     Route::get('/options', [GoodsReceiptController::class, 'options'])
         ->middleware('role_or_permission:owner|purchase.receipt.view|purchase.receipt.create|purchase.receipt.update');
+    Route::get('/summary', [GoodsReceiptController::class, 'summary'])
+        ->middleware('role_or_permission:owner|purchase.receipt.view');
     Route::get('/product-units', [GoodsReceiptController::class, 'productUnits'])
         ->middleware('role_or_permission:owner|purchase.receipt.view|purchase.receipt.create|purchase.receipt.update|purchase.order.view|purchase.order.create|purchase.order.update');
     Route::get('/', [GoodsReceiptController::class, 'index'])
@@ -48,8 +50,6 @@ Route::middleware([
         ->middleware('role_or_permission:owner|purchase.receipt.view');
 });
 
-
-
 /*
  * Rute faktur pembelian. Muat file ini DI DALAM grup rute terproteksi yang sudah Anda punya
  * (auth guard merchant + ResolveMerchantContext), mis. di Routes/api.php module Purchase:
@@ -70,6 +70,10 @@ Route::middleware([
     // Purchase Orders
     Route::get('orders/options', [PurchaseOrderController::class, 'options'])
         ->middleware('role_or_permission:owner|purchase.order.view|purchase.order.create|purchase.order.update');
+    Route::get('orders/suppliers', [PurchaseOrderController::class, 'suppliers'])
+        ->middleware('role_or_permission:owner|purchase.order.view|purchase.order.create|purchase.order.update|purchase.receipt.view|purchase.receipt.create|purchase.receipt.update');
+    Route::get('orders/summary', [PurchaseOrderController::class, 'summary'])
+        ->middleware('role_or_permission:owner|purchase.order.view');
     Route::get('orders/receivable', [PurchaseOrderController::class, 'receivable'])
         ->middleware('role_or_permission:owner|purchase.order.view|purchase.receipt.create');
     Route::get('orders', [PurchaseOrderController::class, 'index'])
@@ -120,8 +124,6 @@ Route::middleware([
     Route::get('invoices/{id}/pdf', [PurchaseInvoiceController::class, 'pdf'])
         ->whereNumber('id')->middleware('role_or_permission:owner|purchase.invoice.view');
 
-
-
     // Didaftarkan lebih dulu agar tidak tertangkap oleh payments/{id}.
     Route::get('payments/payable-invoices', [PurchasePaymentController::class, 'payableInvoices'])
         ->middleware('role_or_permission:owner|purchase.payment.create');
@@ -140,10 +142,10 @@ Route::middleware([
 
     // Purchase Returns (DEC-10)
     Route::get('returns/returnable-receipts', [PurchaseReturnController::class, 'returnableReceipts'])
-        ->middleware('role_or_permission:owner|purchase.return.create');
+        ->middleware('role_or_permission:owner|purchase.return.create|purchase.return.update');
     Route::get('returns/returnable-items/{receiptId}', [PurchaseReturnController::class, 'returnableItems'])
         ->whereNumber('receiptId')
-        ->middleware('role_or_permission:owner|purchase.return.create');
+        ->middleware('role_or_permission:owner|purchase.return.create|purchase.return.update');
     Route::get('returns', [PurchaseReturnController::class, 'index'])
         ->middleware('role_or_permission:owner|purchase.return.view');
     Route::post('returns', [PurchaseReturnController::class, 'store'])
@@ -189,17 +191,17 @@ Route::middleware([
         ->whereNumber('supplierId')
         ->middleware('role_or_permission:owner|purchase.payment.create');
 
-    // Document Attachments (Surat Jalan, Faktur Supplier, Bukti Transfer)
+    // Document Attachments (PR, Surat Jalan, Faktur Supplier, Bukti Transfer)
     Route::get('attachments', [PurchaseAttachmentController::class, 'index'])
-        ->middleware('role_or_permission:owner|purchase.order.view|purchase.receipt.view|purchase.invoice.view|purchase.payment.view|purchase.return.view');
+        ->middleware('role_or_permission:owner|purchase.request.view|purchase.order.view|purchase.receipt.view|purchase.invoice.view|purchase.payment.view|purchase.return.view');
     Route::post('attachments', [PurchaseAttachmentController::class, 'store'])
-        ->middleware('role_or_permission:owner|purchase.order.update|purchase.receipt.update|purchase.invoice.update|purchase.payment.create|purchase.return.update');
+        ->middleware('role_or_permission:owner|purchase.request.create|purchase.request.update|purchase.order.create|purchase.order.update|purchase.receipt.create|purchase.receipt.update|purchase.invoice.create|purchase.invoice.update|purchase.payment.create|purchase.return.create|purchase.return.update');
     Route::get('attachments/{id}/download', [PurchaseAttachmentController::class, 'download'])
         ->whereNumber('id')
-        ->middleware('role_or_permission:owner|purchase.order.view|purchase.receipt.view|purchase.invoice.view|purchase.payment.view|purchase.return.view');
+        ->middleware('role_or_permission:owner|purchase.request.view|purchase.order.view|purchase.receipt.view|purchase.invoice.view|purchase.payment.view|purchase.return.view');
     Route::delete('attachments/{id}', [PurchaseAttachmentController::class, 'destroy'])
         ->whereNumber('id')
-        ->middleware('role_or_permission:owner|purchase.order.update|purchase.receipt.update|purchase.invoice.update|purchase.payment.void|purchase.return.update');
+        ->middleware('role_or_permission:owner|purchase.request.update|purchase.request.delete|purchase.order.update|purchase.order.delete|purchase.receipt.update|purchase.receipt.delete|purchase.invoice.update|purchase.invoice.delete|purchase.payment.void|purchase.return.update|purchase.return.delete');
 
     // Purchase Settings (Policy, 3-Way Matching, Print PDF)
     Route::get('settings', [PurchaseSettingsController::class, 'show'])

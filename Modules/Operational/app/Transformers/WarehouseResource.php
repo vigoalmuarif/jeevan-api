@@ -17,40 +17,45 @@ class WarehouseResource extends JsonResource
         }
 
         $regionCount = $this->relationLoaded('regions') ? $this->regions->count() : 0;
+        $isSystemOutlet = (bool) ($this->is_system_outlet ?? false);
 
-        if ($primaryBranch) {
+        if ($isSystemOutlet) {
             $category = 'branch_primary';
-            $categoryLabel = 'Gudang Utama';
+            $categoryLabel = 'Stok Outlet';
+        } elseif ($primaryBranch) {
+            $category = 'branch_warehouse_pos';
+            $categoryLabel = 'Gudang Cabang (POS)';
         } elseif ($firstBranch) {
             $category = 'branch_secondary';
-            $categoryLabel = 'Gudang Tambahan';
+            $categoryLabel = 'Gudang Cabang';
         } elseif ($regionCount > 1) {
             $category = 'central_multi_region';
-            $categoryLabel = 'Pusat Distribusi (Multi-Regional)';
+            $categoryLabel = 'Gudang Pusat (Multi-Regional)';
         } else {
             $category = 'independent_regional';
-            $categoryLabel = 'Gudang Mandiri';
+            $categoryLabel = 'Gudang Pusat (DC)';
         }
 
         $assignedBranch = $primaryBranch ?? $firstBranch;
 
         return [
-            'id'         => $this->id,
-            'name'       => $this->name,
-            'slug'       => $this->slug,
-            'code'       => $this->code,
-            'type'       => $this->type,
-            'address'    => $this->address,
-            'phone'      => $this->phone,
-            'category'   => $category,
+            'id' => $this->id,
+            'name' => $this->name,
+            'slug' => $this->slug,
+            'code' => $this->code,
+            'type' => $this->type,
+            'is_system_outlet' => $isSystemOutlet,
+            'address' => $this->address,
+            'phone' => $this->phone,
+            'category' => $category,
             'category_label' => $categoryLabel,
-            'branch_id'   => $assignedBranch?->id,
+            'branch_id' => $assignedBranch?->id,
             'branch_name' => $assignedBranch?->name,
             'branch_code' => $assignedBranch?->code,
-            'is_main'    => (bool) $primaryBranch,
+            'is_main' => (bool) $primaryBranch,
             'is_primary' => (bool) $primaryBranch,
-            'is_active'  => $this->is_active,
-            'branches'   => $this->whenLoaded('branches', fn () => $this->branches->map(fn ($branch) => [
+            'is_active' => $this->is_active,
+            'branches' => $this->whenLoaded('branches', fn () => $this->branches->map(fn ($branch) => [
                 'id' => $branch->id,
                 'name' => $branch->name,
                 'code' => $branch->code,

@@ -22,7 +22,7 @@ class ModifierGroupService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
-        $with = Schema::hasTable('modifier_option_recipes')
+        $with = $this->hasRecipeTable()
             ? ['options.recipes.ingredientUnit.unit:id,name,code', 'options.recipes.ingredientUnit.variant:id,product_id,name', 'options.recipes.ingredientUnit.variant.product:id,name']
             : ['options'];
 
@@ -50,7 +50,7 @@ class ModifierGroupService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
-        $with = Schema::hasTable('modifier_option_recipes')
+        $with = $this->hasRecipeTable()
             ? ['options.recipes.ingredientUnit.unit:id,name,code', 'options.recipes.ingredientUnit.variant:id,product_id,name', 'options.recipes.ingredientUnit.variant.product:id,name']
             : ['options'];
 
@@ -221,7 +221,7 @@ class ModifierGroupService
 
         $retainedIds = [];
         $now = now();
-        $hasRecipeTable = Schema::hasTable('modifier_option_recipes');
+        $hasRecipeTable = $this->hasRecipeTable();
 
         foreach ($options as $index => $opt) {
             $optId = isset($opt['id']) ? (int) $opt['id'] : null;
@@ -286,5 +286,10 @@ class ModifierGroupService
                 ->whereIn('id', $toDeleteIds)
                 ->delete();
         }
+    }
+
+    private function hasRecipeTable(): bool
+    {
+        return ! app()->runningUnitTests() || Schema::hasTable('modifier_option_recipes');
     }
 }

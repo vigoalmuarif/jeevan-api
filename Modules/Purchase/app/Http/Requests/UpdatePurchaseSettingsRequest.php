@@ -3,7 +3,9 @@
 namespace Modules\Purchase\Http\Requests;
 
 use Illuminate\Foundation\Http\FormRequest;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
+use Modules\Core\Helpers\MerchantContext;
 
 class UpdatePurchaseSettingsRequest extends FormRequest
 {
@@ -14,7 +16,20 @@ class UpdatePurchaseSettingsRequest extends FormRequest
 
     public function rules(): array
     {
+        $merchantId = MerchantContext::id() ?? (int) ($this->user('merchant')?->merchant_id ?? 0);
+
         return [
+            'default_tax_id' => Schema::hasTable('taxes')
+                ? [
+                    'nullable',
+                    'integer',
+                    Rule::exists('taxes', 'id')
+                        ->where('merchant_id', $merchantId)
+                        ->where('is_active', true)
+                        ->whereIn('scope', ['purchase', 'both'])
+                        ->whereNull('deleted_at'),
+                ]
+                : ['nullable', 'integer'],
             'default_tax_rate' => ['required', 'numeric', 'between:0,100'],
             'tax_in_cost' => ['required', 'boolean'],
             'prices_include_tax' => ['required', 'boolean'],

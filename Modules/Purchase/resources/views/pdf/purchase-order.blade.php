@@ -1,11 +1,39 @@
 @extends('purchase::pdf.layout')
 
 @php
-    $fmtMoney = fn ($v) => 'Rp ' . number_format((float) $v, 0, ',', '.');
+    use Modules\Purchase\Support\Numeric;
+
+    $fmtMoney = fn ($v) => 'Rp ' . number_format((float) Numeric::roundHalfUp($v ?? '0', 0), 0, ',', '.');
     $fmtQty = fn ($v) => rtrim(rtrim(number_format((float) $v, 4, ',', '.'), '0'), ',');
+
+    $watermarkMap = [
+        'draft' => 'DRAFT — BELUM DISETUJUI',
+        'pending_approval' => 'MENUNGGU PERSETUJUAN',
+        'revision_requested' => 'PERLU REVISI — BELUM BERLAKU',
+        'rejected' => 'DITOLAK',
+        'cancelled' => 'DIBATALKAN',
+        'closed' => 'DITUTUP',
+    ];
+    $statusVal = $order->status?->value ?? (string) $order->status;
+    $watermarkText = $watermarkMap[$statusVal] ?? null;
+
+    $itemDiscountTotal = '0.0000';
+    foreach ($order->items as $item) {
+        $itemDiscountTotal = bcadd($itemDiscountTotal, Numeric::string($item->discount_amount, '0'), 4);
+    }
+    $grossSubtotal = bcadd(Numeric::string($order->items_subtotal, '0'), $itemDiscountTotal, 4);
+    $hasItemDiscount = bccomp($itemDiscountTotal, '0', 4) > 0;
+    $hasDocDiscount = bccomp(Numeric::string($order->discount_amount, '0'), '0', 4) > 0;
+    $paymentTermDays = (int) ($order->supplier?->payment_term_days ?? 0);
 @endphp
 
 @section('content')
+    @if($watermarkText)
+        <div style="margin-bottom: 10px; padding: 6px 10px; border: 1px dashed #64748b; background: #f8fafc; text-align: center; font-weight: bold; font-size: 10px; letter-spacing: 0.8px; color: #334155;">
+            STATUS DOKUMEN: {{ $watermarkText }}
+        </div>
+    @endif
+
     <table class="info-grid">
         <tr>
             <td>
@@ -13,6 +41,9 @@
                 <div class="bold" style="font-size: 11px;">{{ $order->supplier?->name ?? '-' }}</div>
                 @if($order->supplier?->code)
                     <div class="muted">Kode: {{ $order->supplier->code }}</div>
+                @endif
+                @if(!empty($order->supplier?->address))
+                    <div class="muted">{{ $order->supplier->address }}</div>
                 @endif
                 @if($order->supplier?->phone || $order->supplier?->email)
                     <div class="muted">
@@ -43,6 +74,10 @@
                             <td class="meta-val">: {{ $order->branch->name }}</td>
                         </tr>
                     @endif
+                    <tr>
+                        <td class="meta-label">Syarat Pembayaran</td>
+                        <td class="meta-val">: {{ $paymentTermDays > 0 ? 'Tempo ' . $paymentTermDays . ' Hari' : 'Tunai / Cash' }}</td>
+                    </tr>
                 </table>
             </td>
         </tr>
@@ -95,22 +130,18 @@
                 </div>
             </td>
             <td style="width: 45%;">
-                @php
-                    $itemDiscountTotal = $order->items->sum(fn ($item) => (float) $item->discount_amount);
-                    $grossSubtotal = (float) $order->items_subtotal + $itemDiscountTotal;
-                @endphp
                 <table class="totals">
                     <tr>
-                        <td>{{ $itemDiscountTotal > 0 ? 'Subtotal Bruto' : 'Subtotal' }}</td>
+                        <td>{{ $hasItemDiscount ? 'Subtotal Bruto' : 'Subtotal' }}</td>
                         <td class="text-right">{{ $fmtMoney($grossSubtotal) }}</td>
                     </tr>
-                    @if($itemDiscountTotal > 0)
+                    @if($hasItemDiscount)
                         <tr>
                             <td>Diskon Per Item</td>
                             <td class="text-right">-{{ $fmtMoney($itemDiscountTotal) }}</td>
                         </tr>
                     @endif
-                    @if((float) $order->discount_amount > 0)
+                    @if($hasDocDiscount)
                         <tr>
                             <td>Diskon Dokumen</td>
                             <td class="text-right">-{{ $fmtMoney($order->discount_amount) }}</td>
@@ -134,12 +165,18 @@
             <td>
                 <div>Dibuat Oleh,</div>
                 <div class="sig-space"></div>
-                <div class="sig-line">Purchasing / Admin</div>
+                <div class="sig-line">{{ $order->creator?->name ?? 'Purchasing / Admin' }}</div>
+                @if($order->created_at)
+                    <div class="muted" style="font-size: 8px; margin-top: 2px;">{{ $order->created_at->format('d/m/Y H:i') }}</div>
+                @endif
             </td>
             <td>
                 <div>Disetujui Oleh,</div>
                 <div class="sig-space"></div>
-                <div class="sig-line">Manager / Owner</div>
+                <div class="sig-line">{{ $order->approver?->name ?? 'Manager / Owner' }}</div>
+                @if($order->approved_at)
+                    <div class="muted" style="font-size: 8px; margin-top: 2px;">{{ $order->approved_at->format('d/m/Y H:i') }}</div>
+                @endif
             </td>
             <td>
                 <div>Konfirmasi Supplier,</div>

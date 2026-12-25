@@ -2,13 +2,22 @@
 
 namespace Modules\Inventory\Services;
 
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
 
 /** The single write path for current stock and the immutable stock ledger. */
 class StockService
 {
+    private static ?bool $hasStockBatchesTable = null;
+
+    public static function resetSchemaCache(): void
+    {
+        self::$hasStockBatchesTable = null;
+    }
+
     public function recordMutation(
         int $warehouseId,
         int $productVariantId,
@@ -24,6 +33,7 @@ class StockService
         // barang). Hanya dipakai untuk mutasi keluar (quantity < 0). Lihat penjelasan di bawah.
         ?float $reversedUnitCost = null,
         ?bool $allowNegativeOverride = null,
+        bool $skipAutoFefo = false,
     ): object {
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
@@ -80,9 +90,14 @@ class StockService
             // posisi sebelum mutasi masuk tersebut.
             if ($reversedUnitCost !== null) {
                 $unitCost = $reversedUnitCost;
-                $averageCostAfter = ($after > 0)
-                    ? (($before * $averageCostBefore) + ($quantity * $reversedUnitCost)) / $after
-                    : $averageCostBefore;
+                if ($after > 0) {
+                    $revertedValue = ($before * $averageCostBefore) + ($quantity * $reversedUnitCost);
+                    $averageCostAfter = $revertedValue > 0
+                        ? ($revertedValue / $after)
+                        : $averageCostBefore;
+                } else {
+                    $averageCostAfter = $averageCostBefore;
+                }
             } else {
                 // Mutasi keluar biasa: biaya = rata-rata berjalan.
                 // [DEC-09] Jika avg_cost <= 0 (mis. stok awal 0 atau penjualan mendahului input barang),
@@ -101,7 +116,7 @@ class StockService
 
         $unitCost = round(max(0, $unitCost), 4);
         $averageCostAfter = $after == 0.0 ? 0 : round(max(0, $averageCostAfter), 4);
-        $effectiveAt = $mutatedAt ? \Illuminate\Support\Carbon::parse($mutatedAt) : now();
+        $effectiveAt = $mutatedAt ? Carbon::parse($mutatedAt) : now();
 
         DB::table('warehouse_stocks')
             ->where('id', $stock->id)
@@ -132,9 +147,47 @@ class StockService
             'created_at' => now(),
         ]);
 
-        // Pemotongan otomatis FEFO untuk mutasi keluar (selain void GR yang membalik batch spesifiknya sendiri).
-        if ($quantity < 0 && $mutationType !== 'purchase_receipt_void' && \Illuminate\Support\Facades\Schema::hasTable('stock_batches')) {
-            app(StockBatchService::class)->deductFefo($warehouseId, $productVariantId, abs($quantity));
+        // Pemotongan otomatis Smart FEFO untuk mutasi keluar (selain void GR, retur pembelian, expiry write-off, void adjustment, dan batch eksplisit seperti Stock Opname).
+        if (! $skipAutoFefo && $quantity < 0 && ! in_array($mutationType, ['purchase_receipt_void', 'purchase_return', 'expiry_writeoff', 'stock_adjustment_void'], true)) {
+            if (self::$hasStockBatchesTable === null) {
+                self::$hasStockBatchesTable = Schema::hasTable('stock_batches');
+            }
+            if (self::$hasStockBatchesTable) {
+                app(StockBatchService::class)->deductFefo(
+                    warehouseId: $warehouseId,
+                    productVariantId: $productVariantId,
+                    baseQuantity: abs($quantity),
+                    stockMutationId: (int) $mutationId,
+                    mutationType: $mutationType,
+                );
+            }
+        }
+
+        // Pemulihan batch otomatis saat void penjualan POS / void resep berdasarkan stock_mutation_batches asal.
+        if ($quantity > 0 && in_array($mutationType, ['sales_void', 'recipe_void'], true) && $referenceType && $referenceId) {
+            if (self::$hasStockBatchesTable === null) {
+                self::$hasStockBatchesTable = Schema::hasTable('stock_batches');
+            }
+            if (self::$hasStockBatchesTable) {
+                $sourceTypes = $mutationType === 'recipe_void' ? ['recipe_out'] : ['sales_out', 'pos_sale'];
+                $sourceMutationId = DB::table('stock_mutations')
+                    ->where('merchant_id', $merchantId)
+                    ->where('warehouse_id', $warehouseId)
+                    ->where('product_variant_id', $productVariantId)
+                    ->where('reference_type', $referenceType)
+                    ->where('reference_id', $referenceId)
+                    ->whereIn('mutation_type', $sourceTypes)
+                    ->orderByDesc('id')
+                    ->value('id');
+
+                if ($sourceMutationId) {
+                    app(StockBatchService::class)->restoreFromMutation(
+                        sourceMutationId: (int) $sourceMutationId,
+                        maxQuantity: abs($quantity),
+                        reversalMutationId: (int) $mutationId,
+                    );
+                }
+            }
         }
 
         return (object) [

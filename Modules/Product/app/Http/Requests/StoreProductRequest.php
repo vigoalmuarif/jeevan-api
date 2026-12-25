@@ -1,27 +1,35 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Product\Http\Requests;
 
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
 use Modules\Core\Abstracts\BaseFormRequest;
+use Modules\Product\Http\Requests\Concerns\HasProductValidationMessages;
 
 class StoreProductRequest extends BaseFormRequest
 {
+    use HasProductValidationMessages;
+
     protected string $permissionPrefix = 'product';
 
     public function rules(): array
     {
         $merchantId = $this->merchantId();
-        $unitExists = fn ($query) => $query->whereNull('merchant_id')->orWhere('merchant_id', $merchantId);
-        $catalogExists = fn ($query) => $query->whereNull('merchant_id')->orWhere('merchant_id', $merchantId);
+        $activeScoped = fn ($query) => $query
+            ->where('is_active', true)
+            ->whereNull('deleted_at')
+            ->where(fn ($q) => $q->whereNull('merchant_id')->orWhere('merchant_id', $merchantId));
 
         return [
             'type' => ['sometimes', Rule::in(['product', 'raw_material', 'semi_finished', 'service'])],
             'name' => ['required', 'string', 'max:255'],
             'description' => ['nullable', 'string'],
-            'brand_id' => ['nullable', 'integer', Rule::exists('brands', 'id')->where($catalogExists)],
+            'brand_id' => ['nullable', 'integer', Rule::exists('brands', 'id')->where($activeScoped)],
             'category_ids' => ['sometimes', 'array'],
-            'category_ids.*' => ['integer', 'distinct', Rule::exists('categories', 'id')->where($catalogExists)],
+            'category_ids.*' => ['integer', 'distinct', Rule::exists('categories', 'id')->where($activeScoped)],
             'supplier_ids' => ['sometimes', 'array'],
             'supplier_ids.*' => [
                 'integer',
@@ -31,10 +39,30 @@ class StoreProductRequest extends BaseFormRequest
                     ->where('is_active', true)
                     ->whereNull('deleted_at'),
             ],
+            'modifier_group_ids' => ['sometimes', 'array'],
+            'modifier_group_ids.*' => [
+                'integer',
+                'distinct',
+                Rule::exists('modifier_groups', 'id')
+                    ->where('merchant_id', $merchantId)
+                    ->where('is_active', true)
+                    ->whereNull('deleted_at'),
+            ],
             'track_stock' => ['sometimes', 'boolean'],
             'can_be_sold' => ['sometimes', 'boolean'],
             'can_be_purchased' => ['sometimes', 'boolean'],
             'is_taxable' => ['sometimes', 'boolean'],
+            'tax_id' => Schema::hasTable('taxes')
+                ? [
+                    'sometimes',
+                    'nullable',
+                    'integer',
+                    Rule::exists('taxes', 'id')
+                        ->where('merchant_id', $merchantId)
+                        ->where('is_active', true)
+                        ->whereNull('deleted_at'),
+                ]
+                : ['sometimes', 'nullable', 'integer'],
             'tax_rate' => ['nullable', 'numeric', 'between:0,100'],
             'min_stock' => ['nullable', 'numeric', 'min:0'],
             'weight' => ['nullable', 'numeric', 'min:0'],
@@ -43,23 +71,23 @@ class StoreProductRequest extends BaseFormRequest
             'images.*' => ['required', 'image', 'mimes:jpg,jpeg,png,webp', 'max:5120'],
 
             // Simple product: the backend creates one default variant.
-            'sku' => ['required_without:variants', 'nullable', 'string', 'max:255', Rule::unique('product_variants', 'sku')->where('merchant_id', $merchantId)],
-            'base_unit_id' => ['required_without:variants', 'nullable', 'integer', Rule::exists('units', 'id')->where($unitExists)],
+            'sku' => ['required_without:variants', 'nullable', 'string', 'max:255', Rule::unique('product_variants', 'sku')->where('merchant_id', $merchantId)->whereNull('deleted_at')],
+            'base_unit_id' => ['required_without:variants', 'nullable', 'integer', Rule::exists('units', 'id')->where($activeScoped)],
             'barcode' => ['nullable', 'string', 'max:255', Rule::unique('product_variant_units', 'barcode')->where('merchant_id', $merchantId)->whereNull('deleted_at')],
             'cost' => ['sometimes', 'numeric', 'min:0'],
             'default_price' => ['sometimes', 'numeric', 'min:0'],
 
             // Multi-variant product.
             'variants' => ['sometimes', 'array', 'min:1'],
-            'variants.*.sku' => ['required', 'string', 'max:255', Rule::unique('product_variants', 'sku')->where('merchant_id', $merchantId)],
+            'variants.*.sku' => ['required', 'string', 'max:255', Rule::unique('product_variants', 'sku')->where('merchant_id', $merchantId)->whereNull('deleted_at')],
             'variants.*.name' => ['nullable', 'string', 'max:255'],
             'variants.*.is_default' => ['sometimes', 'boolean'],
-            'variants.*.base_unit_id' => ['required', 'integer', Rule::exists('units', 'id')->where($unitExists)],
+            'variants.*.base_unit_id' => ['required', 'integer', Rule::exists('units', 'id')->where($activeScoped)],
             'variants.*.barcode' => ['nullable', 'string', 'max:255', Rule::unique('product_variant_units', 'barcode')->where('merchant_id', $merchantId)->whereNull('deleted_at')],
             'variants.*.cost' => ['sometimes', 'numeric', 'min:0'],
             'variants.*.default_price' => ['sometimes', 'numeric', 'min:0'],
             'variants.*.additional_units' => ['sometimes', 'array'],
-            'variants.*.additional_units.*.unit_id' => ['required', 'integer', Rule::exists('units', 'id')->where($unitExists)],
+            'variants.*.additional_units.*.unit_id' => ['required', 'integer', Rule::exists('units', 'id')->where($activeScoped)],
             'variants.*.additional_units.*.conversion_value' => ['required', 'numeric', 'gt:0'],
             'variants.*.additional_units.*.barcode' => ['nullable', 'string', 'max:255', Rule::unique('product_variant_units', 'barcode')->where('merchant_id', $merchantId)->whereNull('deleted_at')],
             'variants.*.additional_units.*.cost' => ['sometimes', 'numeric', 'min:0'],
@@ -85,7 +113,8 @@ class StoreProductRequest extends BaseFormRequest
     public function withValidator($validator): void
     {
         $validator->after(function ($validator) {
-            if ($this->boolean('is_taxable') && $this->input('tax_rate') === null) {
+            $hasTaxId = $this->filled('tax_id');
+            if ($this->boolean('is_taxable') && ! $hasTaxId && ($this->input('tax_rate') === null || $this->input('tax_rate') === '')) {
                 $validator->errors()->add('tax_rate', 'Tarif pajak wajib diisi untuk produk kena pajak.');
             }
             if ($this->input('type') === 'service' && $this->boolean('track_stock')) {

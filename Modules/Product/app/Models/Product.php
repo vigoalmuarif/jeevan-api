@@ -5,8 +5,10 @@ namespace Modules\Product\Models;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Modules\Core\Abstracts\BaseModel;
+use Modules\Core\Models\Tax;
 use Modules\Core\Traits\BelongsToMerchant;
 use Modules\Partner\Models\Supplier;
 
@@ -55,6 +57,11 @@ class Product extends BaseModel
         return $this->belongsTo(Brand::class);
     }
 
+    public function tax(): BelongsTo
+    {
+        return $this->belongsTo(Tax::class);
+    }
+
     public function suppliers(): BelongsToMany
     {
         return $this->belongsToMany(Supplier::class, 'product_supplier')
@@ -69,5 +76,10 @@ class Product extends BaseModel
             ->orderByPivot('sort_order')
             ->orderBy('modifier_groups.sort_order')
             ->withTimestamps();
+    }
+
+    public function bundle(): HasOne
+    {
+        return $this->hasOne(ProductBundle::class, 'product_id');
     }
 }

@@ -1,9 +1,12 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Purchase\Services;
 
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Modules\Core\Helpers\MerchantContext;
 
 /**
@@ -135,7 +138,7 @@ class SupplierCatalogService
      * Perbarui harga beli terakhir (per satuan dasar) pada entri katalog supplier yang sudah terdaftar.
      * Sengaja hanya UPDATE (bukan INSERT) agar produk umum tanpa supplier tidak terkunci ke 1 supplier.
      *
-     * @param array<int, string> $baseUnitPriceByProductId product_id => harga netto per satuan dasar
+     * @param  array<int, string>  $baseUnitPriceByProductId  product_id => harga netto per satuan dasar
      */
     public function recordLastPurchasePrices(int $supplierId, array $baseUnitPriceByProductId, mixed $purchasedAt = null): void
     {
@@ -167,6 +170,68 @@ class SupplierCatalogService
                     'last_purchased_at' => $timestamp,
                     'updated_at' => now(),
                 ]);
+        }
+    }
+
+    /**
+     * Hitung ulang last_purchase_price dari GR posted terbaru setelah pembatalan (void) GR.
+     *
+     * @param  list<int>  $productIds
+     */
+    public function recalculateLastPurchasePrices(int $supplierId, array $productIds): void
+    {
+        if ($productIds === [] || ! Schema::hasTable('product_supplier')) {
+            return;
+        }
+
+        $merchantId = $this->requireMerchant();
+        $registeredProductIds = DB::table('product_supplier')
+            ->where('merchant_id', $merchantId)
+            ->where('supplier_id', $supplierId)
+            ->whereIn('product_id', array_values(array_unique(array_map('intval', $productIds))))
+            ->pluck('product_id');
+
+        foreach ($registeredProductIds as $productId) {
+            $latest = DB::table('goods_receipt_items as gri')
+                ->join('goods_receipts as gr', 'gr.id', '=', 'gri.goods_receipt_id')
+                ->join('product_variants as pv', 'pv.id', '=', 'gri.product_variant_id')
+                ->where('gr.merchant_id', $merchantId)
+                ->where('gri.merchant_id', $merchantId)
+                ->where('pv.merchant_id', $merchantId)
+                ->where('gr.supplier_id', $supplierId)
+                ->where('gr.status', 'posted')
+                ->whereNull('gr.deleted_at')
+                ->where('pv.product_id', (int) $productId)
+                ->orderByDesc('gr.receipt_date')
+                ->orderByDesc('gr.id')
+                ->orderByDesc('gri.id')
+                ->first(['gri.subtotal', 'gri.base_quantity', 'gri.unit_cost', 'gr.receipt_date']);
+
+            if ($latest && bccomp((string) $latest->base_quantity, '0', 4) > 0) {
+                $price = bccomp((string) $latest->subtotal, '0', 4) > 0
+                    ? bcdiv((string) $latest->subtotal, (string) $latest->base_quantity, 4)
+                    : (string) $latest->unit_cost;
+
+                DB::table('product_supplier')
+                    ->where('merchant_id', $merchantId)
+                    ->where('supplier_id', $supplierId)
+                    ->where('product_id', (int) $productId)
+                    ->update([
+                        'last_purchase_price' => $price,
+                        'last_purchased_at' => $latest->receipt_date ?? now(),
+                        'updated_at' => now(),
+                    ]);
+            } else {
+                DB::table('product_supplier')
+                    ->where('merchant_id', $merchantId)
+                    ->where('supplier_id', $supplierId)
+                    ->where('product_id', (int) $productId)
+                    ->update([
+                        'last_purchase_price' => null,
+                        'last_purchased_at' => null,
+                        'updated_at' => now(),
+                    ]);
+            }
         }
     }
 

@@ -119,16 +119,16 @@
                         <td>Pajak (PPN)</td>
                         <td class="text-right">{{ $fmtMoney($receipt->tax_amount) }}</td>
                     </tr>
-                    @if((float) ($receipt->landed_cost_amount ?? 0) > 0)
-                        <tr>
-                            <td>Biaya Tambahan (Landed Cost)</td>
-                            <td class="text-right">{{ $fmtMoney($receipt->landed_cost_amount) }}</td>
-                        </tr>
-                    @endif
                     <tr class="grand">
                         <td>TOTAL NILAI</td>
                         <td class="text-right">{{ $fmtMoney($receipt->grand_total) }}</td>
                     </tr>
+                    @if((float) ($receipt->landed_cost_amount ?? 0) > 0)
+                        <tr>
+                            <td class="muted" style="padding-top: 6px; font-size: 9px;">Biaya Tambahan (Landed Cost — Masuk HPP)</td>
+                            <td class="text-right muted" style="padding-top: 6px; font-size: 9px;">+{{ $fmtMoney($receipt->landed_cost_amount) }}</td>
+                        </tr>
+                    @endif
                 </table>
             </td>
         </tr>

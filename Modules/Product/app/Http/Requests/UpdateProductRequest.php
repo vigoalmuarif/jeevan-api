@@ -1,15 +1,20 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Product\Http\Requests;
 
-use Illuminate\Validation\Validator;
-use Illuminate\Validation\Rule;
-use Modules\Core\Abstracts\BaseFormRequest;
-use Modules\Core\Helpers\MerchantContext;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\Validator;
+use Modules\Core\Abstracts\BaseFormRequest;
+use Modules\Product\Http\Requests\Concerns\HasProductValidationMessages;
 
 class UpdateProductRequest extends BaseFormRequest
 {
+    use HasProductValidationMessages;
+
     protected string $permissionPrefix = 'product';
 
     protected function isUpdate(): bool
@@ -39,7 +44,10 @@ class UpdateProductRequest extends BaseFormRequest
     public function rules(): array
     {
         $merchantId = $this->merchantId();
-        $catalogExists = fn ($query) => $query->whereNull('merchant_id')->orWhere('merchant_id', $merchantId);
+        $catalogExists = fn ($query) => $query
+            ->where('is_active', true)
+            ->whereNull('deleted_at')
+            ->where(fn ($q) => $q->whereNull('merchant_id')->orWhere('merchant_id', $merchantId));
 
         return [
             'type' => ['sometimes', Rule::in(['product', 'raw_material', 'semi_finished', 'service'])],
@@ -61,6 +69,17 @@ class UpdateProductRequest extends BaseFormRequest
             'can_be_sold' => ['sometimes', 'boolean'],
             'can_be_purchased' => ['sometimes', 'boolean'],
             'is_taxable' => ['sometimes', 'boolean'],
+            'tax_id' => Schema::hasTable('taxes')
+                ? [
+                    'sometimes',
+                    'nullable',
+                    'integer',
+                    Rule::exists('taxes', 'id')
+                        ->where('merchant_id', $merchantId)
+                        ->where('is_active', true)
+                        ->whereNull('deleted_at'),
+                ]
+                : ['sometimes', 'nullable', 'integer'],
             'tax_rate' => ['sometimes', 'nullable', 'numeric', 'between:0,100'],
             'min_stock' => ['sometimes', 'nullable', 'numeric', 'min:0'],
             'weight' => ['sometimes', 'nullable', 'numeric', 'min:0'],
@@ -74,16 +93,25 @@ class UpdateProductRequest extends BaseFormRequest
 
     public function withValidator(Validator $validator): void
     {
-        $validator->after(function (Validator $validator) {
-            $current = DB::table('products')->where('id', $this->route('product'))
-                ->where('merchant_id', MerchantContext::id())->first(['type', 'track_stock', 'is_taxable', 'tax_rate']);
+        $validator->after(function (Validator $validator): void {
+            $current = DB::table('products')
+                ->where('id', $this->route('product'))
+                ->where('merchant_id', $this->merchantId())
+                ->whereNull('deleted_at')
+                ->first(['type', 'track_stock', 'is_taxable', 'tax_rate']);
+
+            if ($current !== null && $this->has('type') && $this->input('type') !== $current->type) {
+                $validator->errors()->add('type', 'Jenis produk tidak dapat diubah setelah produk dibuat.');
+            }
+
             $isTaxable = $this->has('is_taxable') ? $this->boolean('is_taxable') : (bool) $current?->is_taxable;
             $taxRate = $this->has('tax_rate') ? $this->input('tax_rate') : $current?->tax_rate;
-            if ($isTaxable && $taxRate === null) {
+            $hasTaxId = $this->filled('tax_id');
+            if ($isTaxable && ! $hasTaxId && ($taxRate === null || $taxRate === '')) {
                 $validator->errors()->add('tax_rate', 'Tarif pajak wajib diisi ketika status kena pajak aktif.');
             }
 
-            $type = $this->input('type', $current?->type);
+            $type = $current?->type ?? $this->input('type');
             $trackStock = $this->has('track_stock') ? $this->boolean('track_stock') : (bool) $current?->track_stock;
             if ($type === 'service' && $trackStock) {
                 $validator->errors()->add('track_stock', 'Produk jasa tidak dapat mengelola stok.');

@@ -11,6 +11,7 @@ use Modules\Sales\Http\Requests\PosCatalogRequest;
 use Modules\Sales\Http\Requests\PosCustomerSearchRequest;
 use Modules\Sales\Http\Requests\PosStocksRequest;
 use Modules\Sales\Http\Requests\ResolvePosPriceRequest;
+use Modules\Sales\Http\Requests\ResolvePosPricesBatchRequest;
 use Modules\Sales\Http\Requests\ToggleSoldOutRequest;
 use Modules\Sales\Services\PosCatalogService;
 
@@ -68,6 +69,21 @@ class PosCatalogController extends Controller
 
         return response()->json([
             'data' => $result,
+        ]);
+    }
+
+    public function resolvePrices(ResolvePosPricesBatchRequest $request): JsonResponse
+    {
+        $validated = $request->validated();
+
+        $results = $this->catalogService->resolvePricesBatch(
+            items: $validated['items'],
+            priceListId: isset($validated['price_list_id']) ? (int) $validated['price_list_id'] : null,
+            branchId: isset($validated['branch_id']) ? (int) $validated['branch_id'] : null,
+        );
+
+        return response()->json([
+            'data' => $results,
         ]);
     }
 

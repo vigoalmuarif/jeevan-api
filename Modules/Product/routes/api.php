@@ -1,15 +1,16 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
+use Modules\Product\Http\Controllers\AssortmentController;
 use Modules\Product\Http\Controllers\BrandController;
 use Modules\Product\Http\Controllers\CategoryController;
-use Modules\Product\Http\Controllers\ProductController;
-use Modules\Product\Http\Controllers\PriceListController;
-use Modules\Product\Http\Controllers\ProductPriceController;
-use Modules\Product\Http\Controllers\ProductVariantUnitController;
-use Modules\Product\Http\Controllers\AssortmentController;
 use Modules\Product\Http\Controllers\ModifierGroupController;
+use Modules\Product\Http\Controllers\PriceListController;
+use Modules\Product\Http\Controllers\ProductBundleController;
+use Modules\Product\Http\Controllers\ProductController;
+use Modules\Product\Http\Controllers\ProductPriceController;
 use Modules\Product\Http\Controllers\ProductRecipeController;
+use Modules\Product\Http\Controllers\ProductVariantUnitController;
 use Modules\Product\Http\Controllers\UnitController;
 
 Route::middleware([
@@ -70,8 +71,16 @@ Route::middleware([
         Route::delete('variants/{variant}/recipe', [ProductRecipeController::class, 'destroy'])->whereNumber('variant')->middleware('role_or_permission:owner|product.update');
         Route::put('modifier-options/{modifierOption}/recipes', [ProductRecipeController::class, 'syncModifierOption'])->whereNumber('modifierOption')->middleware('role_or_permission:owner|product.update');
 
+        // Master Paket & Combo Produk (Lintas Industri — Fase 4)
+        Route::get('bundles/component-search', [ProductBundleController::class, 'componentSearch'])->middleware('role_or_permission:owner|product.view|product.create|product.update');
+        Route::get('bundles', [ProductBundleController::class, 'index'])->middleware('role_or_permission:owner|product.view');
+        Route::post('bundles', [ProductBundleController::class, 'store'])->middleware('role_or_permission:owner|product.create');
+        Route::get('bundles/{bundle}', [ProductBundleController::class, 'show'])->whereNumber('bundle')->middleware('role_or_permission:owner|product.view');
+        Route::patch('bundles/{bundle}', [ProductBundleController::class, 'update'])->whereNumber('bundle')->middleware('role_or_permission:owner|product.update');
+        Route::delete('bundles/{bundle}', [ProductBundleController::class, 'destroy'])->whereNumber('bundle')->middleware('role_or_permission:owner|product.delete');
+
         Route::name('products.')
-            ->group(function() {
+            ->group(function () {
                 Route::apiResource('units', UnitController::class)->names('units');
                 Route::apiResource('categories', CategoryController::class)->names('categories');
                 Route::apiResource('brands', BrandController::class)->names('brands');

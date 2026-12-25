@@ -20,6 +20,7 @@ class StockRequestItem extends BaseModel
         'base_quantity',
         'approved_base_quantity',
         'transferred_base_quantity',
+        'procured_base_quantity',
         'notes',
     ];
 
@@ -35,6 +36,7 @@ class StockRequestItem extends BaseModel
             'base_quantity' => 'decimal:4',
             'approved_base_quantity' => 'decimal:4',
             'transferred_base_quantity' => 'decimal:4',
+            'procured_base_quantity' => 'decimal:4',
         ];
     }
 
@@ -53,4 +55,3 @@ class StockRequestItem extends BaseModel
         return $this->belongsTo(Unit::class);
     }
 }
-

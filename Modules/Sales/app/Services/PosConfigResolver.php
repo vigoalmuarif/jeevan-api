@@ -214,6 +214,30 @@ class PosConfigResolver
             }
         }
 
+        if (array_key_exists('discount_policy', $data)) {
+            if ($data['discount_policy'] === null) {
+                unset($extraConfig['discount_policy']);
+            } elseif (is_array($data['discount_policy'])) {
+                $rawPolicy = $data['discount_policy'];
+                $maxPct = $rawPolicy['max_cashier_discount_percent'] ?? null;
+                $maxAmt = $rawPolicy['max_cashier_discount_amount'] ?? null;
+                $extraConfig['discount_policy'] = [
+                    'allow_manual_ad_hoc_discount' => array_key_exists('allow_manual_ad_hoc_discount', $rawPolicy)
+                        ? (bool) $rawPolicy['allow_manual_ad_hoc_discount']
+                        : true,
+                    'max_cashier_discount_percent' => ($maxPct !== null && $maxPct !== '')
+                        ? round(max(0.0, min(100.0, (float) $maxPct)), 2)
+                        : null,
+                    'max_cashier_discount_amount' => ($maxAmt !== null && $maxAmt !== '')
+                        ? round(max(0.0, (float) $maxAmt), 2)
+                        : null,
+                    'require_reason_for_manual_discount' => array_key_exists('require_reason_for_manual_discount', $rawPolicy)
+                        ? (bool) $rawPolicy['require_reason_for_manual_discount']
+                        : false,
+                ];
+            }
+        }
+
         // Batch-validate merchant ownership of all selected price lists (1 query, strict tenant isolation)
         $uniqueIds = array_values(array_unique($priceListIdsToCheck));
         if (! empty($uniqueIds) && Schema::hasTable('price_lists')) {
@@ -270,6 +294,12 @@ class PosConfigResolver
             'delivery' => null,
         ];
         $deliveryChannels = [];
+        $discountPolicy = [
+            'allow_manual_ad_hoc_discount' => true,
+            'max_cashier_discount_percent' => null,
+            'max_cashier_discount_amount' => null,
+            'require_reason_for_manual_discount' => false,
+        ];
 
         // 1. Apply branch-level operational overrides (non-entitlement-gated preferences)
         if ($setting !== null) {
@@ -337,6 +367,23 @@ class PosConfigResolver
                     ];
                 }
             }
+            if (! empty($extra['discount_policy']) && is_array($extra['discount_policy'])) {
+                $rawPolicy = $extra['discount_policy'];
+                $discountPolicy = [
+                    'allow_manual_ad_hoc_discount' => array_key_exists('allow_manual_ad_hoc_discount', $rawPolicy)
+                        ? (bool) $rawPolicy['allow_manual_ad_hoc_discount']
+                        : true,
+                    'max_cashier_discount_percent' => isset($rawPolicy['max_cashier_discount_percent']) && $rawPolicy['max_cashier_discount_percent'] !== ''
+                        ? round(max(0.0, min(100.0, (float) $rawPolicy['max_cashier_discount_percent'])), 2)
+                        : null,
+                    'max_cashier_discount_amount' => isset($rawPolicy['max_cashier_discount_amount']) && $rawPolicy['max_cashier_discount_amount'] !== ''
+                        ? round(max(0.0, (float) $rawPolicy['max_cashier_discount_amount']), 2)
+                        : null,
+                    'require_reason_for_manual_discount' => array_key_exists('require_reason_for_manual_discount', $rawPolicy)
+                        ? (bool) $rawPolicy['require_reason_for_manual_discount']
+                        : false,
+                ];
+            }
         }
 
         // 2. Enforce strict server-side module entitlement gates (cannot be bypassed by preset or branch override)
@@ -388,6 +435,7 @@ class PosConfigResolver
             'auto_cleaning_after_payment' => $autoCleaningAfterPayment,
             'channel_price_lists' => $channelPriceLists,
             'delivery_channels' => $deliveryChannels,
+            'discount_policy' => $discountPolicy,
             'has_branch_override' => $setting !== null,
             'capabilities' => $capabilities,
         ];

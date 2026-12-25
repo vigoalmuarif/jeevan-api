@@ -35,13 +35,16 @@ class UpdatePurchaseReturnRequest extends FormRequest
             ],
             'return_date' => ['required', 'date'],
             'settlement_method' => ['required', Rule::enum(SettlementMethod::class)],
+            'refund_method' => ['nullable', Rule::in(['cash', 'transfer', 'qris', 'other'])],
+            'refund_account_name' => ['nullable', 'string', 'max:100'],
+            'refund_reference_number' => ['nullable', 'string', 'max:80'],
+            'refund_received_at' => ['nullable', 'date'],
             'reason_code' => ['required', Rule::enum(ReturnReason::class)],
             'notes' => ['nullable', 'string', 'max:5000'],
             'items' => ['required', 'array', 'min:1'],
-            'items.*.goods_receipt_item_id' => ['required', 'integer', 'min:1'],
+            'items.*.goods_receipt_item_id' => ['required', 'integer', 'min:1', 'distinct'],
             'items.*.unit_quantity' => ['required', 'numeric', 'gt:0'],
             'items.*.reason' => ['nullable', 'string', 'max:255'],
         ];
     }
 }
-

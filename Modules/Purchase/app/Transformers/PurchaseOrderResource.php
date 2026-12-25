@@ -1,47 +1,102 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Purchase\Transformers;
 
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
-use Illuminate\Support\Facades\DB;
-use Modules\Purchase\Enums\DocumentStatus;
+use Modules\Purchase\Support\Numeric;
 
 class PurchaseOrderResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
-        $merchantId = (int) $this->merchant_id;
-        $poItemIds = collect($this->items ?? [])->pluck('id')->filter()->all();
+        $returnedQuantities = $this->getAttribute('returned_quantities_by_item') ?? [];
+        $receiptReturns = $this->getAttribute('receipt_return_counts') ?? [];
+        $approvalSummary = $this->getAttribute('approval_summary') ?? [
+            'approval_steps' => [],
+            'current_approval_step' => null,
+            'can_current_user_approve' => null,
+        ];
+        $linkedRequests = $this->getAttribute('linked_purchase_requests') ?? [];
 
-        // Hitung kuantitas retur per baris item PO yang sudah diposting
-        $returnedQuantities = empty($poItemIds)
-            ? collect()
-            : DB::table('purchase_return_items as pri')
-                ->join('purchase_returns as pr', 'pr.id', '=', 'pri.purchase_return_id')
-                ->join('goods_receipt_items as gri', 'gri.id', '=', 'pri.goods_receipt_item_id')
-                ->where('pr.merchant_id', $merchantId)
-                ->where('pri.merchant_id', $merchantId)
-                ->where('gri.merchant_id', $merchantId)
-                ->whereIn('gri.purchase_order_item_id', $poItemIds)
-                ->where('pr.status', DocumentStatus::Posted->value)
-                ->whereNull('pr.deleted_at')
-                ->groupBy('gri.purchase_order_item_id')
-                ->selectRaw('gri.purchase_order_item_id, SUM(pri.unit_quantity) as total_returned_unit, SUM(pri.base_quantity) as total_returned_base')
-                ->get()
-                ->keyBy('purchase_order_item_id');
+        $totalReturnedPoUnits = '0.0000';
+        $hasReturns = false;
 
-        $receiptIds = collect($this->goodsReceipts ?? [])->pluck('id')->filter()->all();
-        $receiptReturns = empty($receiptIds)
-            ? collect()
-            : DB::table('purchase_returns')
-                ->where('merchant_id', $merchantId)
-                ->whereIn('goods_receipt_id', $receiptIds)
-                ->where('status', DocumentStatus::Posted->value)
-                ->whereNull('deleted_at')
-                ->groupBy('goods_receipt_id')
-                ->selectRaw('goods_receipt_id, COUNT(*) as return_count')
-                ->pluck('return_count', 'goods_receipt_id');
+        $itemsData = collect($this->items ?? [])->map(function ($item) use ($returnedQuantities, &$totalReturnedPoUnits, &$hasReturns) {
+            $convRate = Numeric::string($item->conversion_rate, '1');
+            $hasConv = bccomp($convRate, '0', 6) > 0;
+
+            $baseQtyStr = bcadd(Numeric::string($item->base_quantity, '0'), '0', 4);
+            $receivedBaseStr = bcadd(Numeric::string($item->received_base_quantity, '0'), '0', 4);
+
+            $rem = bcsub($baseQtyStr, $receivedBaseStr, 4);
+            if (bccomp($rem, '0', 4) < 0) {
+                $rem = '0.0000';
+            }
+            $remainingUnitQty = $hasConv
+                ? Numeric::roundHalfUp(bcdiv($rem, $convRate, 10), 4)
+                : $rem;
+
+            $rawReturnedBase = $returnedQuantities[$item->id] ?? null;
+            if ($rawReturnedBase !== null) {
+                $hasReturns = true;
+            }
+            $returnedBaseStr = $rawReturnedBase !== null
+                ? bcadd(Numeric::string($rawReturnedBase, '0'), '0', 4)
+                : '0.0000';
+            $returnedUnitStr = $hasConv
+                ? Numeric::roundHalfUp(bcdiv($returnedBaseStr, $convRate, 10), 4)
+                : $returnedBaseStr;
+
+            $totalReturnedPoUnits = bcadd($totalReturnedPoUnits, $returnedUnitStr, 4);
+
+            $receivedUnitStr = $hasConv
+                ? Numeric::roundHalfUp(bcdiv($receivedBaseStr, $convRate, 10), 4)
+                : $receivedBaseStr;
+
+            $netReceivedBaseStr = bcsub($receivedBaseStr, $returnedBaseStr, 4);
+            if (bccomp($netReceivedBaseStr, '0', 4) < 0) {
+                $netReceivedBaseStr = '0.0000';
+            }
+            $netReceivedUnitStr = $hasConv
+                ? Numeric::roundHalfUp(bcdiv($netReceivedBaseStr, $convRate, 10), 4)
+                : $netReceivedBaseStr;
+
+            return [
+                'id' => $item->id,
+                'product_id' => $item->productVariant?->product_id,
+                'product_variant_id' => $item->product_variant_id,
+                'product_name' => $item->productVariant?->product?->name,
+                'variant_name' => $item->productVariant?->name,
+                'sku' => $item->productVariant?->sku,
+                'unit_id' => $item->unit_id,
+                'unit_name' => $item->unit?->name,
+                'unit_code' => $item->unit?->code,
+                'unit_quantity' => $item->unit_quantity,
+                'conversion_rate' => $item->conversion_rate,
+                'base_quantity' => $item->base_quantity,
+                'received_base_quantity' => $item->received_base_quantity,
+                'received_unit_quantity' => (float) $receivedUnitStr,
+                'returned_unit_quantity' => (float) $returnedUnitStr,
+                'returned_base_quantity' => (float) $returnedBaseStr,
+                'net_received_base_quantity' => (float) $netReceivedBaseStr,
+                'net_received_unit_quantity' => (float) $netReceivedUnitStr,
+                'remaining_base_quantity' => $rem,
+                'remaining_unit_quantity' => $remainingUnitQty,
+                'unit_price' => $item->unit_price,
+                'discount_type' => $item->discount_type?->value,
+                'discount_value' => $item->discount_value,
+                'discount_amount' => $item->discount_amount,
+                'tax_rate' => $item->tax_rate,
+                'tax_amount' => $item->tax_amount,
+                'line_total' => $item->line_total,
+                'notes' => $item->notes,
+                'available_units' => $item->getAttribute('available_units') ?? [],
+                'catalog_supplier_ids' => $item->getAttribute('catalog_supplier_ids') ?? [],
+            ];
+        })->values();
 
         return [
             'id' => $this->id,
@@ -77,81 +132,18 @@ class PurchaseOrderResource extends JsonResource
             'cancelled_at' => $this->cancelled_at?->toISOString(),
             'cancelled_by_name' => $this->canceller?->name,
             'cancel_reason' => $this->cancel_reason,
-            ...app(\Modules\Purchase\Services\PurchaseApprovalService::class)
-                ->getDocumentApprovalSummary(\Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_ORDER, (int) $this->id),
+            'closed_at' => $this->closed_at?->toISOString(),
+            'closed_by_name' => $this->relationLoaded('closer') ? $this->closer?->name : null,
+            'close_reason' => $this->close_reason ?? null,
+            ...$approvalSummary,
             'created_by_name' => $this->creator?->name,
             'updated_by_name' => $this->updater?->name,
             'created_at' => $this->created_at?->toISOString(),
             'updated_at' => $this->updated_at?->toISOString(),
-            'has_returns' => $returnedQuantities->isNotEmpty(),
-            'total_returned_items' => (float) $returnedQuantities->sum('total_returned_unit'),
-            'purchase_requests' => collect($this->items ?? [])
-                ->flatMap(fn ($item) => collect($item->requestLinks ?? [])->map(fn ($link) => $link->requestItem?->purchaseRequest))
-                ->filter()
-                ->unique('id')
-                ->values()
-                ->map(fn ($request) => [
-                    'id' => $request->id,
-                    'document_number' => $request->document_number,
-                    'request_date' => $request->request_date?->toDateString(),
-                ]),
-            'items' => collect($this->items ?? [])->map(function ($item) use ($returnedQuantities) {
-                $rem = bcsub((string) $item->base_quantity, (string) $item->received_base_quantity, 4);
-                $remainingUnitQty = bccomp((string) $item->conversion_rate, '0', 6) > 0
-                    ? bcdiv($rem, (string) $item->conversion_rate, 4)
-                    : $rem;
-
-                $retRow = $returnedQuantities->get($item->id);
-                $returnedUnitStr = $retRow && $retRow->total_returned_unit !== null
-                    ? number_format((float) $retRow->total_returned_unit, 4, '.', '')
-                    : '0.0000';
-                $returnedBaseStr = $retRow && $retRow->total_returned_base !== null
-                    ? number_format((float) $retRow->total_returned_base, 4, '.', '')
-                    : '0.0000';
-                $receivedBaseStr = number_format((float) $item->received_base_quantity, 4, '.', '');
-                $netReceivedBaseStr = bcsub($receivedBaseStr, $returnedBaseStr, 4);
-                if (bccomp($netReceivedBaseStr, '0', 4) < 0) {
-                    $netReceivedBaseStr = '0.0000';
-                }
-                $netReceivedUnitStr = bccomp((string) $item->conversion_rate, '0', 6) > 0
-                    ? bcdiv($netReceivedBaseStr, (string) $item->conversion_rate, 4)
-                    : $netReceivedBaseStr;
-                $receivedUnitStr = bccomp((string) $item->conversion_rate, '0', 6) > 0
-                    ? bcdiv($receivedBaseStr, (string) $item->conversion_rate, 4)
-                    : $receivedBaseStr;
-
-                return [
-                    'id' => $item->id,
-                    'product_variant_id' => $item->product_variant_id,
-                    'product_name' => $item->productVariant?->product?->name,
-                    'variant_name' => $item->productVariant?->name,
-                    'sku' => $item->productVariant?->sku,
-                    'unit_id' => $item->unit_id,
-                    'unit_name' => $item->unit?->name,
-                    'unit_code' => $item->unit?->code,
-                    'unit_quantity' => $item->unit_quantity,
-                    'conversion_rate' => $item->conversion_rate,
-                    'base_quantity' => $item->base_quantity,
-                    'received_base_quantity' => $item->received_base_quantity,
-                    'received_unit_quantity' => (float) $receivedUnitStr,
-                    'returned_unit_quantity' => (float) $returnedUnitStr,
-                    'returned_base_quantity' => (float) $returnedBaseStr,
-                    'net_received_base_quantity' => (float) $netReceivedBaseStr,
-                    'net_received_unit_quantity' => (float) $netReceivedUnitStr,
-                    'remaining_base_quantity' => $rem,
-                    'remaining_unit_quantity' => $remainingUnitQty,
-                    'unit_price' => $item->unit_price,
-                    'discount_type' => $item->discount_type?->value,
-                    'discount_value' => $item->discount_value,
-                    'discount_amount' => $item->discount_amount,
-                    'tax_rate' => $item->tax_rate,
-                    'tax_amount' => $item->tax_amount,
-                    'line_total' => $item->line_total,
-                    'notes' => $item->notes,
-                    'available_units' => $item->getAttribute('available_units') ?? [],
-                    'catalog_supplier_ids' => $item->getAttribute('catalog_supplier_ids') ?? [],
-                ];
-            })->values(),
+            'has_returns' => $hasReturns,
+            'total_returned_items' => (float) $totalReturnedPoUnits,
+            'purchase_requests' => collect($linkedRequests)->values(),
+            'items' => $itemsData,
             'goods_receipts' => collect($this->goodsReceipts ?? [])->map(fn ($gr) => [
                 'id' => $gr->id,
                 'document_number' => $gr->document_number,

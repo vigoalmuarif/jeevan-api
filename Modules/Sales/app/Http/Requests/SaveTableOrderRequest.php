@@ -42,6 +42,9 @@ class SaveTableOrderRequest extends FormRequest
             'items.*.modifiers' => ['nullable', 'array'],
             'items.*.modifiers.*.modifier_option_id' => ['required_with:items.*.modifiers', 'integer', 'min:1'],
             'items.*.modifiers.*.quantity' => ['nullable', 'integer', 'min:1', 'max:99'],
+            'items.*.bundle_selections' => ['nullable', 'array'],
+            'items.*.bundle_selections.*.product_bundle_group_id' => ['required_with:items.*.bundle_selections', 'integer', 'min:1'],
+            'items.*.bundle_selections.*.product_bundle_item_id' => ['required_with:items.*.bundle_selections', 'integer', 'min:1'],
         ];
     }
 }

@@ -4,12 +4,13 @@ namespace Modules\Operational\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Validation\ValidationException;
+use Modules\Core\Abstracts\BaseController;
 use Modules\Operational\Http\Requests\StoreWarehouseRequest;
 use Modules\Operational\Http\Requests\UpdateWarehouseRequest;
-use Modules\Operational\Transformers\WarehouseResource;
 use Modules\Operational\Models\Warehouse;
 use Modules\Operational\Services\WarehouseService;
-use Modules\Core\Abstracts\BaseController;
+use Modules\Operational\Transformers\WarehouseResource;
 
 class WarehouseController extends BaseController
 {
@@ -41,7 +42,14 @@ class WarehouseController extends BaseController
         return $this->created(new WarehouseResource($warehouse));
     }
 
-    public function edit(Warehouse $warehouse): JsonResponse {
+    public function edit(Warehouse $warehouse): JsonResponse
+    {
+        if ($warehouse->isSystemOutlet()) {
+            throw ValidationException::withMessages([
+                'warehouse' => 'Lokasi Stok Outlet dikelola otomatis melalui menu Cabang dan tidak dapat diubah dari menu Gudang.',
+            ]);
+        }
+
         return $this->success(
             new WarehouseResource(
                 $warehouse->load(['branches:id,code,name', 'regions:id,name,code,type'])
@@ -61,7 +69,8 @@ class WarehouseController extends BaseController
         return $this->success(new WarehouseResource($warehouse));
     }
 
-    public function destroy(Warehouse $warehouse): JsonResponse {
+    public function destroy(Warehouse $warehouse): JsonResponse
+    {
         $this->warehouseService->delete($warehouse);
 
         return $this->noContent();

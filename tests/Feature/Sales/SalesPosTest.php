@@ -6,6 +6,8 @@ namespace Tests\Feature\Sales;
 
 use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Foundation\Auth\User;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
@@ -17,14 +19,19 @@ use Modules\Sales\Enums\SalesTransactionStatus;
 use Modules\Sales\Services\CashierShiftService;
 use Modules\Sales\Services\PosCatalogService;
 use Modules\Sales\Services\SalesTransactionService;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 use Tests\TestCase;
 
 class SalesPosTest extends TestCase
 {
     private Merchant $merchantA;
+
     private Merchant $merchantB;
+
     private CashierShiftService $shiftService;
+
     private PosCatalogService $catalogService;
+
     private SalesTransactionService $txService;
 
     protected function setUp(): void
@@ -572,6 +579,93 @@ class SalesPosTest extends TestCase
         $this->assertCount(1, $priceQueries);
     }
 
+    public function test_pos_resolve_prices_batch_returns_accurate_prices_for_price_list(): void
+    {
+        $plId = DB::table('price_lists')->insertGetId([
+            'merchant_id' => 1,
+            'name' => 'Member',
+            'default_markup_percent' => -10,
+            'is_active' => true,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        // Override manual khusus unit 200 di daftar harga Member
+        DB::table('product_prices')->insert([
+            'merchant_id' => 1,
+            'product_variant_unit_id' => 200,
+            'price_list_id' => $plId,
+            'branch_id' => null,
+            'min_qty' => 1,
+            'pricing_mode' => 'fixed',
+            'price' => 12500,
+            'is_active' => true,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $catalogService = app(PosCatalogService::class);
+        $results = $catalogService->resolvePricesBatch(
+            items: [
+                ['product_variant_unit_id' => 100, 'quantity' => 1], // default 20000 -> auto -10% = 18000
+                ['product_variant_unit_id' => 200, 'quantity' => 2], // override Member = 12500
+            ],
+            priceListId: $plId,
+            branchId: 1,
+        );
+
+        $this->assertCount(2, $results);
+        $this->assertEquals(18000.0, (float) $results[0]['price']);
+        $this->assertSame('price_list_markup', $results[0]['source']);
+        $this->assertEquals(12500.0, (float) $results[1]['price']);
+        $this->assertSame('product_price', $results[1]['source']);
+    }
+
+    public function test_hold_bill_preserves_price_list_id_on_complete_when_omitted(): void
+    {
+        $plId = DB::table('price_lists')->insertGetId([
+            'merchant_id' => 1,
+            'name' => 'Member -10%',
+            'default_markup_percent' => -10,
+            'is_active' => true,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $shift = $this->shiftService->open([
+            'branch_id' => 1,
+            'user_id' => 1,
+            'opening_cash' => 50000,
+        ]);
+
+        // Buat Hold Bill dengan daftar harga Member (-10%) untuk unit 200 (default 15000 -> 13500, non-taxable)
+        $held = $this->txService->create([
+            'branch_id' => 1,
+            'cashier_shift_id' => $shift->id,
+            'status' => 'held',
+            'hold_label' => 'Member Hold',
+            'price_list_id' => $plId,
+            'items' => [
+                ['product_variant_unit_id' => 200, 'quantity' => 2], // 2 * 13500 = 27000
+            ],
+        ]);
+
+        $this->assertEquals(27000.0, (float) $held->grand_total);
+        $this->assertSame($plId, (int) $held->price_list_id);
+
+        // Complete Hold Bill TANPA mengirim ulang price_list_id -> harus tetap 27000 (bukan balik 30000!)
+        $completed = $this->txService->completeHeld($held->id, [
+            'cashier_shift_id' => $shift->id,
+            'payments' => [
+                ['payment_method' => 'cash', 'amount' => 30000],
+            ],
+        ]);
+
+        $this->assertEquals(SalesTransactionStatus::Completed, $completed->status);
+        $this->assertEquals(27000.0, (float) $completed->grand_total);
+        $this->assertSame($plId, (int) $completed->price_list_id);
+    }
+
     public function test_void_soft_deleted_non_stock_product_does_not_create_ghost_stock(): void
     {
         DB::table('products')->insert([
@@ -666,7 +760,7 @@ class SalesPosTest extends TestCase
             'opening_cash' => 100000,
         ]);
 
-        $otherCashier = new class extends \Illuminate\Foundation\Auth\User
+        $otherCashier = new class extends User
         {
             public $id = 99;
 
@@ -686,15 +780,15 @@ class SalesPosTest extends TestCase
             }
         };
 
-        \Illuminate\Support\Facades\Auth::guard('merchant')->setUser($otherCashier);
+        Auth::guard('merchant')->setUser($otherCashier);
 
         try {
             $this->shiftService->close($shiftOwnedByUser1->id, ['actual_cash' => 100000]);
             $this->fail('Cashier without sales.shift.manage should not be able to close another cashier shift.');
-        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+        } catch (HttpException $e) {
             $this->assertEquals(403, $e->getStatusCode());
         } finally {
-            \Illuminate\Support\Facades\Auth::guard('merchant')->logout();
+            Auth::guard('merchant')->logout();
         }
     }
 
@@ -835,6 +929,7 @@ class SalesPosTest extends TestCase
             $table->id();
             $table->unsignedBigInteger('merchant_id');
             $table->string('name');
+            $table->decimal('default_markup_percent', 8, 2)->nullable();
             $table->boolean('is_active')->default(true);
             $table->timestamps();
         });

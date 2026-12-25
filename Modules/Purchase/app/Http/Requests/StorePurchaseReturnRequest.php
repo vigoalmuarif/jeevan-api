@@ -42,10 +42,9 @@ class StorePurchaseReturnRequest extends FormRequest
             'reason_code' => ['required', Rule::enum(ReturnReason::class)],
             'notes' => ['nullable', 'string', 'max:5000'],
             'items' => ['required', 'array', 'min:1'],
-            'items.*.goods_receipt_item_id' => ['required', 'integer', 'min:1'],
+            'items.*.goods_receipt_item_id' => ['required', 'integer', 'min:1', 'distinct'],
             'items.*.unit_quantity' => ['required', 'numeric', 'gt:0'],
             'items.*.reason' => ['nullable', 'string', 'max:255'],
         ];
     }
 }
-

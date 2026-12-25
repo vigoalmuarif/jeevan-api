@@ -71,6 +71,8 @@ class ReceivablePurchaseOrderResource extends JsonResource
                     'tax_amount' => $item->tax_amount,
                     'line_total' => $item->line_total,
                     'notes' => $item->notes,
+                    'track_expiry' => (bool) ($item->productVariant?->product?->track_expiry ?? false),
+                    'available_units' => $item->getAttribute('available_units') ?? [],
                 ];
             })->values(),
         ];

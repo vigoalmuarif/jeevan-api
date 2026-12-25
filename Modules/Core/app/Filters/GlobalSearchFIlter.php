@@ -2,8 +2,8 @@
 
 namespace Modules\Core\Filters;
 
-use Spatie\QueryBuilder\Filters\Filter;
 use Illuminate\Database\Eloquent\Builder;
+use Spatie\QueryBuilder\Filters\Filter;
 
 class GlobalSearchFilter implements Filter
 {
@@ -11,11 +11,20 @@ class GlobalSearchFilter implements Filter
 
     public function __invoke(Builder $query, mixed $value, string $property): void
     {
-        $keyword = '%' . trim((string) $value) . '%';
+        $raw = trim((string) $value);
+        if ($raw === '') {
+            return;
+        }
 
-        $query->where(function (Builder $q) use ($keyword) {
+        $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $raw);
+        $keyword = '%'.$escaped.'%';
+        $operator = $query->getConnection()->getDriverName() === 'pgsql' ? 'ILIKE' : 'LIKE';
+
+        $query->where(function (Builder $q) use ($keyword, $operator) {
+            $grammar = $q->getGrammar();
             foreach ($this->columns as $column) {
-                $q->orWhere($column, 'ILIKE', $keyword);
+                $wrapped = $grammar->wrap($column);
+                $q->orWhereRaw("{$wrapped} {$operator} ? ESCAPE '\\'", [$keyword]);
             }
         });
     }

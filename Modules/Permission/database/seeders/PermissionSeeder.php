@@ -29,13 +29,13 @@ class PermissionSeeder extends Seeder
         foreach ($permissions as $permission) {
             Permission::updateOrCreate(
                 [
-                    'name'       => $permission['name'],
+                    'name' => $permission['name'],
                     'guard_name' => 'merchant',
                 ],
                 [
-                    'group'        => $permission['group'],
+                    'group' => $permission['group'],
                     'display_name' => $permission['display_name'],
-                    'description'  => $permission['description'] ?? null,
+                    'description' => $permission['description'] ?? null,
                 ]
             );
         }
@@ -89,7 +89,6 @@ class PermissionSeeder extends Seeder
             ['group' => 'warehouse', 'name' => 'core.warehouse.update', 'module_code' => 'operational',  'display_name' => 'Edit Gudang'],
             ['group' => 'warehouse', 'name' => 'core.warehouse.delete', 'module_code' => 'operational',  'display_name' => 'Hapus Gudang'],
 
-
             // ------------------------------------------------
             // Product
             // ------------------------------------------------
@@ -105,7 +104,6 @@ class PermissionSeeder extends Seeder
             ['group' => 'category', 'name' => 'product.category.create', 'module_code' => 'product',  'display_name' => 'Tambah Kategori'],
             ['group' => 'category', 'name' => 'product.category.update', 'module_code' => 'product',  'display_name' => 'Edit Kategori'],
             ['group' => 'category', 'name' => 'product.category.delete', 'module_code' => 'product',  'display_name' => 'Hapus Kategori'],
-
 
             // ------------------------------------------------
             // Unit Product
@@ -160,7 +158,13 @@ class PermissionSeeder extends Seeder
             ['group' => 'inventory', 'name' => 'inventory.adjustment.create', 'module_code' => 'inventory',    'display_name' => 'Buat Adjustment Stok'],
             ['group' => 'inventory', 'name' => 'inventory.adjustment.approve', 'module_code' => 'inventory',    'display_name' => 'Approve Adjustment Stok'],
 
-            #Transfer stok
+            ['group' => 'inventory', 'name' => 'inventory.opname.view',    'module_code' => 'inventory',    'display_name' => 'Lihat Stock Opname'],
+            ['group' => 'inventory', 'name' => 'inventory.opname.create',  'module_code' => 'inventory',    'display_name' => 'Buat Stock Opname'],
+            ['group' => 'inventory', 'name' => 'inventory.opname.count',   'module_code' => 'inventory',    'display_name' => 'Hitung Fisik Stock Opname'],
+            ['group' => 'inventory', 'name' => 'inventory.opname.approve', 'module_code' => 'inventory',    'display_name' => 'Review & Posting Stock Opname'],
+            ['group' => 'inventory', 'name' => 'inventory.opname.cancel',  'module_code' => 'inventory',    'display_name' => 'Batalkan Stock Opname'],
+
+            // Transfer stok
 
             ['group' => 'inventory', 'name' => 'inventory.transfer.view', 'module_code' => 'inventory',  'display_name' => 'Transfer Stok'],
             ['group' => 'inventory', 'name' => 'inventory.transfer.create', 'module_code' => 'inventory',  'display_name' => 'Buat Transfer Stok'],
@@ -178,7 +182,6 @@ class PermissionSeeder extends Seeder
             ['group' => 'inventory', 'name' => 'inventory.request.cancel',   'module_code' => 'inventory', 'display_name' => 'Batalkan Permintaan Stok'],
             ['group' => 'inventory', 'name' => 'inventory.report', 'module_code' => 'inventory',    'display_name' => 'Laporan Stok'],
 
-
             // ------------------------------------------------
             // Purchase
             // ------------------------------------------------
@@ -194,7 +197,6 @@ class PermissionSeeder extends Seeder
             ['group' => 'purchase', 'name' => 'purchase.request.cancel',    'module_code' => 'purchase', 'display_name' => 'Batalkan Purchase Request'],
             ['group' => 'purchase', 'name' => 'purchase.request.close',     'module_code' => 'purchase', 'display_name' => 'Tutup Purchase Request'],
             ['group' => 'purchase', 'name' => 'purchase.request.recommend', 'module_code' => 'purchase', 'display_name' => 'Lihat Rekomendasi Pembelian'],
-
 
             ['group' => 'purchase', 'name' => 'purchase.order.view',    'module_code' => 'purchase', 'display_name' => 'Lihat Purchase Order'],
             ['group' => 'purchase', 'name' => 'purchase.order.create',  'module_code' => 'purchase', 'display_name' => 'Buat Purchase Order'],
@@ -230,7 +232,6 @@ class PermissionSeeder extends Seeder
             ['group' => 'purchase', 'name' => 'purchase.return.post',   'module_code' => 'purchase', 'display_name' => 'Posting Retur Pembelian'],
             ['group' => 'purchase', 'name' => 'purchase.return.void',   'module_code' => 'purchase', 'display_name' => 'Batalkan Retur Pembelian'],
 
-
             // Stok Minimum
             ['group' => 'inventory', 'name' => 'inventory.threshold.view',   'module_code' => 'inventory', 'display_name' => 'Lihat Stok Minimum'],
             ['group' => 'inventory', 'name' => 'inventory.threshold.update', 'module_code' => 'inventory', 'display_name' => 'Atur Stok Minimum'],
@@ -243,6 +244,11 @@ class PermissionSeeder extends Seeder
             ['group' => 'sales', 'name' => 'sales.view',              'module_code' => 'sales', 'display_name' => 'Lihat Riwayat Penjualan'],
             ['group' => 'sales', 'name' => 'sales.void',              'module_code' => 'sales', 'display_name' => 'Batalkan Transaksi Penjualan'],
             ['group' => 'sales', 'name' => 'sales.discount.override', 'module_code' => 'sales', 'display_name' => 'Ubah Diskon POS'],
+            ['group' => 'sales', 'name' => 'sales.discount.manage',   'module_code' => 'sales', 'display_name' => 'Kelola Master Diskon'],
+            ['group' => 'sales', 'name' => 'sales.promotion.view',    'module_code' => 'sales', 'display_name' => 'Lihat Promo Otomatis'],
+            ['group' => 'sales', 'name' => 'sales.promotion.manage',  'module_code' => 'sales', 'display_name' => 'Kelola Promo Otomatis'],
+            ['group' => 'sales', 'name' => 'sales.voucher.view',      'module_code' => 'sales', 'display_name' => 'Lihat Voucher & Kupon'],
+            ['group' => 'sales', 'name' => 'sales.voucher.manage',    'module_code' => 'sales', 'display_name' => 'Kelola Voucher & Kupon'],
 
             // ------------------------------------------------
             // Dashboard

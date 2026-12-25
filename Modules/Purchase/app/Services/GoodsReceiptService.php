@@ -1,20 +1,29 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Purchase\Services;
 
-use Illuminate\Support\Arr;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Core\Support\DataTableConfig;
 use Modules\Core\Support\ServerSideTable;
 use Modules\Inventory\Enums\MutationType;
+use Modules\Inventory\Services\StockBatchService;
 use Modules\Inventory\Services\StockService;
 use Modules\Purchase\Enums\DocumentStatus;
 use Modules\Purchase\Exceptions\PurchaseRuleException;
 use Modules\Purchase\Models\GoodsReceipt;
+use Modules\Purchase\Models\GoodsReceiptItem;
 use Modules\Purchase\Models\PurchaseOrder;
+use Modules\Purchase\Support\Numeric;
 use Spatie\QueryBuilder\AllowedFilter;
 
 /**
@@ -56,60 +65,244 @@ class GoodsReceiptService
 
     public function getPaginated(Request $request): LengthAwarePaginator
     {
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+
+        $invoicedFilter = AllowedFilter::callback('invoiced', function ($query, mixed $value) {
+            if ($value === null || $value === '') {
+                return;
+            }
+            $isInvoiced = filter_var($value, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            if ($isInvoiced === true) {
+                $query->whereNotNull('purchase_invoice_id');
+            } elseif ($isInvoiced === false) {
+                $query->whereNull('purchase_invoice_id');
+            }
+        });
+
         $config = new DataTableConfig(
             allowedFilters: [
                 AllowedFilter::exact('status'),
                 AllowedFilter::exact('supplier_id'),
                 AllowedFilter::exact('warehouse_id'),
+                AllowedFilter::exact('branch_id'),
+                $invoicedFilter,
+                AllowedFilter::callback('receipt_date_from', fn ($q, mixed $v) => $q->whereDate('receipt_date', '>=', $v)),
+                AllowedFilter::callback('receipt_date_to', fn ($q, mixed $v) => $q->whereDate('receipt_date', '<=', $v)),
             ],
             allowedSorts: ['document_number', 'receipt_date', 'grand_total', 'created_at'],
             searchableColumns: ['document_number', 'delivery_note_number'],
             defaultSort: '-receipt_date',
         );
 
-        return ServerSideTable::paginate(
-            GoodsReceipt::query()->with(['supplier:id,name', 'warehouse:id,name'])->withCount('items'),
-            $config,
-            $request
-        );
+        $query = GoodsReceipt::query()
+            ->with([
+                'supplier:id,name',
+                'warehouse:id,name',
+                'purchaseOrder:id,document_number',
+                'invoice:id,document_number',
+            ])
+            ->withCount('items');
+
+        $this->applyBranchScope($query, $accessibleBranchIds, $merchantId);
+
+        return ServerSideTable::paginate($query, $config, $request);
     }
 
-    /** Pilihan aktif untuk form penerimaan, dibatasi ke merchant saat ini. */
+    public function getSummary(Request $request): array
+    {
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+
+        $filterBag = $request->query('filter');
+        $filterArray = is_array($filterBag) ? $filterBag : [];
+        $pick = static fn (string $key): mixed => $filterArray[$key] ?? $request->query($key);
+        $pickInt = static function (mixed $value): ?int {
+            if ($value === null || $value === '' || ! is_numeric($value)) {
+                return null;
+            }
+            $int = (int) $value;
+
+            return $int > 0 ? $int : null;
+        };
+
+        $query = GoodsReceipt::query();
+        $this->applyBranchScope($query, $accessibleBranchIds, $merchantId);
+
+        $status = $pick('status');
+        if (is_string($status) && trim($status) !== '') {
+            $query->where('goods_receipts.status', trim($status));
+        }
+        if ($supplierId = $pickInt($pick('supplier_id'))) {
+            $query->where('goods_receipts.supplier_id', $supplierId);
+        }
+        if ($warehouseId = $pickInt($pick('warehouse_id'))) {
+            $query->where('goods_receipts.warehouse_id', $warehouseId);
+        }
+        if ($branchId = $pickInt($pick('branch_id'))) {
+            $query->where('goods_receipts.branch_id', $branchId);
+        }
+
+        $invoicedRaw = $pick('invoiced');
+        if ($invoicedRaw !== null && $invoicedRaw !== '') {
+            $isInvoiced = filter_var($invoicedRaw, FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            if ($isInvoiced === true) {
+                $query->whereNotNull('goods_receipts.purchase_invoice_id');
+            } elseif ($isInvoiced === false) {
+                $query->whereNull('goods_receipts.purchase_invoice_id');
+            }
+        }
+
+        $dateFrom = $pick('receipt_date_from');
+        if (is_string($dateFrom) && trim($dateFrom) !== '') {
+            $query->whereDate('goods_receipts.receipt_date', '>=', trim($dateFrom));
+        }
+        $dateTo = $pick('receipt_date_to');
+        if (is_string($dateTo) && trim($dateTo) !== '') {
+            $query->whereDate('goods_receipts.receipt_date', '<=', trim($dateTo));
+        }
+
+        $search = $pick('search');
+        if (is_string($search) && trim($search) !== '') {
+            $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], mb_strtolower(trim($search)));
+            $like = '%'.$escaped.'%';
+            $query->where(function ($nested) use ($like): void {
+                $nested->whereRaw('LOWER(goods_receipts.document_number) LIKE ?', [$like])
+                    ->orWhereRaw("LOWER(COALESCE(goods_receipts.delivery_note_number, '')) LIKE ?", [$like]);
+            });
+        }
+
+        $totals = $query
+            ->reorder()
+            ->select([])
+            ->selectRaw("
+                COUNT(*) as total_count,
+                COALESCE(SUM(CASE WHEN goods_receipts.status = 'draft' THEN 1 ELSE 0 END), 0) as draft_count,
+                COALESCE(SUM(CASE WHEN goods_receipts.status = 'posted' THEN 1 ELSE 0 END), 0) as posted_count,
+                COALESCE(SUM(CASE WHEN goods_receipts.status = 'voided' THEN 1 ELSE 0 END), 0) as voided_count,
+                COALESCE(SUM(CASE WHEN goods_receipts.status = 'posted' AND goods_receipts.purchase_invoice_id IS NULL THEN 1 ELSE 0 END), 0) as unbilled_count,
+                COALESCE(SUM(CASE WHEN goods_receipts.status = 'posted' AND goods_receipts.purchase_invoice_id IS NOT NULL THEN 1 ELSE 0 END), 0) as invoiced_count,
+                COALESCE(SUM(CASE WHEN goods_receipts.status = 'posted' THEN goods_receipts.grand_total ELSE 0 END), 0) as posted_amount,
+                COALESCE(SUM(CASE WHEN goods_receipts.status = 'posted' AND goods_receipts.purchase_invoice_id IS NULL THEN goods_receipts.grand_total ELSE 0 END), 0) as unbilled_amount
+            ")
+            ->first();
+
+        return [
+            'total_count' => (int) ($totals->total_count ?? 0),
+            'draft_count' => (int) ($totals->draft_count ?? 0),
+            'posted_count' => (int) ($totals->posted_count ?? 0),
+            'voided_count' => (int) ($totals->voided_count ?? 0),
+            'unbilled_count' => (int) ($totals->unbilled_count ?? 0),
+            'invoiced_count' => (int) ($totals->invoiced_count ?? 0),
+            'posted_amount' => Numeric::roundHalfUp($totals->posted_amount ?? '0', 2),
+            'unbilled_amount' => Numeric::roundHalfUp($totals->unbilled_amount ?? '0', 2),
+        ];
+    }
+
+    /** Pilihan aktif untuk form penerimaan, dibatasi ke merchant dan cabang/gudang user saat ini. */
     public function getOptions(): array
     {
-        $merchantId = MerchantContext::id();
-        abort_unless($merchantId, 403, 'Merchant context is required.');
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
 
-        $suppliers = DB::table('suppliers')
+        $suppliersRaw = DB::table('suppliers')
             ->where('merchant_id', $merchantId)
             ->where('is_active', true)
             ->whereNull('deleted_at')
             ->orderBy('name')
+            ->limit(51)
             ->get(['id', 'name', 'code']);
 
-        $warehouses = DB::table('warehouses')
+        $suppliersHasMore = $suppliersRaw->count() > 50;
+        $suppliers = $suppliersRaw->take(50)->values();
+
+        $hasSystemOutletCol = Schema::hasColumn('warehouses', 'is_system_outlet');
+        $hasTypeCol = Schema::hasColumn('warehouses', 'type');
+        $warehouseCols = ['id', 'name', 'code'];
+        if ($hasTypeCol) {
+            $warehouseCols[] = 'type';
+        }
+        if ($hasSystemOutletCol) {
+            $warehouseCols[] = 'is_system_outlet';
+        }
+
+        $branchByWarehouse = Schema::hasTable('branch_warehouses')
+            ? DB::table('branch_warehouses')
+                ->where('merchant_id', $merchantId)
+                ->where('is_active', true)
+                ->orderByDesc('is_primary')
+                ->get(['warehouse_id', 'branch_id'])
+                ->groupBy('warehouse_id')
+                ->map(fn ($rows) => (int) $rows->first()->branch_id)
+            : collect();
+
+        $allowedWarehouseIds = null;
+        if ($accessibleBranchIds !== null && Schema::hasTable('branch_warehouses')) {
+            $allowedWarehouseIds = $accessibleBranchIds === []
+                ? []
+                : DB::table('branch_warehouses')
+                    ->where('merchant_id', $merchantId)
+                    ->where('is_active', true)
+                    ->whereIn('branch_id', $accessibleBranchIds)
+                    ->pluck('warehouse_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->unique()
+                    ->values()
+                    ->all();
+        }
+
+        $warehousesQuery = DB::table('warehouses')
             ->where('merchant_id', $merchantId)
             ->where('is_active', true)
-            ->whereNull('deleted_at')
+            ->whereNull('deleted_at');
+
+        if ($allowedWarehouseIds !== null) {
+            if ($allowedWarehouseIds === []) {
+                $warehousesQuery->whereRaw('1 = 0');
+            } else {
+                $warehousesQuery->whereIn('id', $allowedWarehouseIds);
+            }
+        }
+
+        $warehouses = $warehousesQuery
             ->orderBy('name')
-            ->get(['id', 'name', 'code']);
+            ->get($warehouseCols)
+            ->map(function ($w) use ($hasTypeCol, $hasSystemOutletCol, $branchByWarehouse) {
+                return [
+                    'id' => (int) $w->id,
+                    'name' => $w->name,
+                    'code' => $w->code,
+                    'type' => $hasTypeCol ? ($w->type ?? 'storage') : 'storage',
+                    'is_system_outlet' => $hasSystemOutletCol ? (bool) ($w->is_system_outlet ?? false) : false,
+                    'branch_id' => $branchByWarehouse->get($w->id),
+                ];
+            })
+            ->values();
 
         $settings = $this->settings->get();
 
-        $orders = DB::table('purchase_orders')
+        $receivableOrdersQuery = DB::table('purchase_orders')
             ->where('merchant_id', $merchantId)
             ->whereIn('status', ['approved', 'partially_received'])
-            ->whereNull('deleted_at')
-            ->orderByDesc('order_date')
-            ->limit(100)
-            ->get(['id', 'document_number', 'supplier_id', 'warehouse_id', 'order_date']);
+            ->whereNull('deleted_at');
+
+        $this->applyBranchScope($receivableOrdersQuery, $accessibleBranchIds, $merchantId, 'purchase_orders');
+
+        $hasReceivableOrders = $receivableOrdersQuery->exists();
 
         return [
             'suppliers' => $suppliers,
+            'suppliers_has_more' => $suppliersHasMore,
             'warehouses' => $warehouses,
-            'orders' => $orders,
+            'has_physical_warehouses' => $warehouses->contains(fn (array $w) => ! $w['is_system_outlet']),
+            'has_receivable_orders' => $hasReceivableOrders,
+            'orders' => [],
             'settings' => [
                 'require_po' => $settings->requirePo,
+                'default_tax_id' => $settings->defaultTaxId,
+                'default_tax_rate' => $settings->defaultTaxRate,
+                'prices_include_tax' => $settings->pricesIncludeTax,
+                'tax_in_cost' => $settings->taxInCost,
             ],
         ];
     }
@@ -173,7 +366,7 @@ class GoodsReceiptService
         $search = trim($search);
         if ($search !== '') {
             $escaped = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], mb_strtolower($search));
-            $like = '%' . $escaped . '%';
+            $like = '%'.$escaped.'%';
             $variantsQuery->where(function ($query) use ($like, $merchantId) {
                 $query->whereRaw('LOWER(p.name) LIKE ?', [$like])
                     ->orWhereRaw("LOWER(COALESCE(pv.name, '')) LIKE ?", [$like])
@@ -195,18 +388,24 @@ class GoodsReceiptService
             });
         }
 
+        $hasTrackExpiryCol = Schema::hasColumn('products', 'track_expiry');
+        $variantCols = [
+            'p.id as product_id',
+            'p.name as product_name',
+            'pv.id as product_variant_id',
+            'pv.name as variant_name',
+            'pv.sku',
+            'p.tax_rate',
+        ];
+        if ($hasTrackExpiryCol) {
+            $variantCols[] = 'p.track_expiry';
+        }
+
         $variants = $variantsQuery
             ->orderBy('p.name')
             ->orderBy('pv.sku')
             ->limit(30)
-            ->get([
-                'p.id as product_id',
-                'p.name as product_name',
-                'pv.id as product_variant_id',
-                'pv.name as variant_name',
-                'pv.sku',
-                'p.tax_rate',
-            ]);
+            ->get($variantCols);
 
         if ($variants->isEmpty()) {
             return [];
@@ -275,11 +474,11 @@ class GoodsReceiptService
         return $variants
             ->map(function ($variant) use ($units, $catalogByProduct, $catalogSuppliersByProduct) {
                 $catalog = $catalogByProduct->get($variant->product_id);
-                $contractBase = $catalog && $catalog->contract_price !== null && (float) $catalog->contract_price > 0
-                    ? (float) $catalog->contract_price
+                $contractBaseStr = $catalog && $catalog->contract_price !== null && bccomp(Numeric::string($catalog->contract_price, '0'), '0', 4) > 0
+                    ? Numeric::string($catalog->contract_price, '0')
                     : null;
-                $lastBase = $catalog && $catalog->last_purchase_price !== null && (float) $catalog->last_purchase_price > 0
-                    ? (float) $catalog->last_purchase_price
+                $lastBaseStr = $catalog && $catalog->last_purchase_price !== null && bccomp(Numeric::string($catalog->last_purchase_price, '0'), '0', 4) > 0
+                    ? Numeric::string($catalog->last_purchase_price, '0')
                     : null;
 
                 return [
@@ -289,6 +488,7 @@ class GoodsReceiptService
                     'variant_name' => $variant->variant_name,
                     'sku' => $variant->sku,
                     'tax_rate' => $variant->tax_rate,
+                    'track_expiry' => (bool) ($variant->track_expiry ?? false),
                     'catalog_supplier_ids' => $catalogSuppliersByProduct->get($variant->product_id) ?? [],
                     'supplier_catalog' => $catalog ? [
                         'supplier_sku' => $catalog->supplier_sku,
@@ -300,14 +500,14 @@ class GoodsReceiptService
                         'is_preferred' => (bool) $catalog->is_preferred,
                     ] : null,
                     'units' => $units->get($variant->product_variant_id, collect())
-                        ->map(function ($unit) use ($contractBase, $lastBase) {
+                        ->map(function ($unit) use ($contractBaseStr, $lastBaseStr) {
                             $row = (array) $unit;
-                            $conv = (float) ($row['conversion_rate'] ?? 1);
-                            if ($contractBase !== null) {
-                                $row['suggested_unit_price'] = round($contractBase * $conv, 4);
+                            $convStr = Numeric::string($row['conversion_rate'] ?? '1', '1');
+                            if ($contractBaseStr !== null) {
+                                $row['suggested_unit_price'] = (float) Numeric::roundHalfUp(bcmul($contractBaseStr, $convStr, 10), 4);
                                 $row['price_source'] = 'contract';
-                            } elseif ($lastBase !== null) {
-                                $row['suggested_unit_price'] = round($lastBase * $conv, 4);
+                            } elseif ($lastBaseStr !== null) {
+                                $row['suggested_unit_price'] = (float) Numeric::roundHalfUp(bcmul($lastBaseStr, $convStr, 10), 4);
                                 $row['price_source'] = 'last_purchase';
                             } else {
                                 $row['suggested_unit_price'] = $row['unit_cost'] !== null ? (float) $row['unit_cost'] : 0.0;
@@ -325,30 +525,71 @@ class GoodsReceiptService
 
     public function find(int $id): GoodsReceipt
     {
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+
+        $relations = [
+            'supplier:id,name,code',
+            'warehouse:id,name,code',
+            'purchaseOrder:id,document_number,order_date',
+            'items.productVariant.product:id,name,track_expiry',
+            'items.unit:id,name,code',
+            'items.batches',
+            'purchaseReturns' => fn ($q) => $q->select([
+                'id', 'merchant_id', 'goods_receipt_id', 'document_number',
+                'return_date', 'status', 'settlement_method', 'reason_code', 'grand_total',
+            ])->orderByDesc('return_date')->orderByDesc('id'),
+            'purchaseReturns.items.productVariant.product:id,name',
+            'purchaseReturns.items.unit:id,name,code',
+            'creator:id,name',
+            'updater:id,name',
+            'poster:id,name',
+            'voider:id,name',
+        ];
+
+        if (Schema::hasTable('branches')) {
+            $relations[] = 'branch:id,name';
+        }
+        if (Schema::hasTable('purchase_invoices')) {
+            $relations[] = 'invoice:id,document_number';
+        }
+        if (Schema::hasTable('purchase_order_items')) {
+            $relations[] = 'items.purchaseOrderItem:id,unit_id,unit_quantity,base_quantity,received_base_quantity,conversion_rate,unit_price';
+            $relations[] = 'items.purchaseOrderItem.unit:id,name,code';
+        }
+
         $receipt = GoodsReceipt::query()
-            ->with([
-                'supplier:id,name,code',
-                'warehouse:id,name,code',
-                'purchaseOrder:id,document_number,order_date',
-                'items.productVariant.product:id,name,track_expiry',
-                'items.unit:id,name,code',
-                'items.batches',
-                'purchaseReturns' => fn ($q) => $q->select([
-                    'id', 'merchant_id', 'goods_receipt_id', 'document_number',
-                    'return_date', 'status', 'settlement_method', 'reason_code', 'grand_total',
-                ])->orderByDesc('return_date')->orderByDesc('id'),
-                'purchaseReturns.items.productVariant.product:id,name',
-                'purchaseReturns.items.unit:id,name,code',
-                'creator:id,name',
-                'updater:id,name',
-                'poster:id,name',
-                'voider:id,name',
-            ])
+            ->with($relations)
             ->findOrFail($id);
 
+        $this->assertReceiptAccessible($receipt, $accessibleBranchIds, $merchantId);
         $this->attachAvailableUnits($receipt);
+        $this->attachReturnedQuantities($receipt);
 
         return $receipt;
+    }
+
+    private function attachReturnedQuantities(GoodsReceipt $receipt): void
+    {
+        if ($receipt->status !== DocumentStatus::Posted || ! Schema::hasTable('purchase_return_items')) {
+            $receipt->setAttribute('returned_quantities_by_item', []);
+
+            return;
+        }
+
+        $returnedQuantities = DB::table('purchase_return_items as pri')
+            ->join('purchase_returns as pr', 'pr.id', '=', 'pri.purchase_return_id')
+            ->where('pr.merchant_id', $receipt->merchant_id)
+            ->where('pri.merchant_id', $receipt->merchant_id)
+            ->where('pr.goods_receipt_id', $receipt->id)
+            ->where('pr.status', DocumentStatus::Posted->value)
+            ->whereNull('pr.deleted_at')
+            ->groupBy('pri.goods_receipt_item_id')
+            ->selectRaw('pri.goods_receipt_item_id, SUM(pri.unit_quantity) as total_returned')
+            ->pluck('total_returned', 'goods_receipt_item_id')
+            ->all();
+
+        $receipt->setAttribute('returned_quantities_by_item', $returnedQuantities);
     }
 
     private function attachAvailableUnits(GoodsReceipt $receipt): void
@@ -409,12 +650,31 @@ class GoodsReceiptService
 
     public function create(array $data, array $lines): GoodsReceipt
     {
-        return DB::transaction(function () use ($data, $lines) {
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+
+        return DB::transaction(function () use ($data, $lines, $merchantId, $accessibleBranchIds) {
             if ($this->settings->get()->requirePo && empty($data['purchase_order_id'])) {
                 throw new PurchaseRuleException('Pengaturan mewajibkan penerimaan barang dibuat dari Purchase Order.');
             }
 
-            $order = $this->loadOrderForReceipt($data['purchase_order_id'] ?? null, (int) $data['supplier_id']);
+            $warehouse = $this->resolveActiveWarehouse((int) ($data['warehouse_id'] ?? 0));
+            $order = $this->loadOrderForReceipt($data['purchase_order_id'] ?? null, (int) $data['supplier_id'], (int) $warehouse->id);
+            if ($order !== null) {
+                $this->assertReceiptDateNotBeforeOrder($order, $data['receipt_date'] ?? null);
+                if (! empty($data['branch_id']) && $order->branch_id !== null && (int) $data['branch_id'] !== (int) $order->branch_id) {
+                    throw new PurchaseRuleException('Cabang penerimaan harus sama dengan cabang pada PO.');
+                }
+            }
+
+            if (empty($data['branch_id'])) {
+                $data['branch_id'] = $order?->branch_id ?? $this->resolveBranchIdForWarehouse((int) $warehouse->id, $merchantId, $accessibleBranchIds);
+            }
+
+            $resolvedBranchId = isset($data['branch_id']) && $data['branch_id'] !== '' ? (int) $data['branch_id'] : null;
+            $this->assertWarehouseBranchLink((int) $warehouse->id, $resolvedBranchId);
+            $this->assertLocationAccessible((int) $warehouse->id, $resolvedBranchId, $accessibleBranchIds, $merchantId);
+
             // Defense-in-depth (IDOR/DoS guard): GR tanpa PO tidak boleh menyimpan purchase_order_item_id mentah.
             if ($order === null) {
                 $lines = array_map(static fn (array $line): array => array_merge($line, ['purchase_order_item_id' => null]), $lines);
@@ -426,7 +686,7 @@ class GoodsReceiptService
                 $this->assertWithinOrder($order, $prepared->items, lock: false);
             }
 
-            $receipt = new GoodsReceipt();
+            $receipt = new GoodsReceipt;
             $receipt->fill(array_merge(
                 Arr::only($data, self::HEADER_FIELDS),
                 $prepared->header,
@@ -441,10 +701,14 @@ class GoodsReceiptService
     }
 
     /** Hanya draft; item diganti seluruhnya karena belum ada stok yang bergerak. */
-    public function update(GoodsReceipt $receipt, array $data, array $lines): GoodsReceipt
+    public function update(GoodsReceipt|int $receipt, array $data, array $lines): GoodsReceipt
     {
-        return DB::transaction(function () use ($receipt, $data, $lines) {
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+
+        return DB::transaction(function () use ($receipt, $data, $lines, $merchantId, $accessibleBranchIds) {
             $receipt = $this->lock($receipt);
+            $this->assertReceiptAccessible($receipt, $accessibleBranchIds, $merchantId);
 
             if (! $receipt->status->isEditable()) {
                 throw new PurchaseRuleException('Hanya penerimaan berstatus draft yang dapat diubah.');
@@ -454,7 +718,23 @@ class GoodsReceiptService
                 throw new PurchaseRuleException('Pengaturan mewajibkan penerimaan barang dibuat dari Purchase Order.');
             }
 
-            $order = $this->loadOrderForReceipt($data['purchase_order_id'] ?? null, (int) $data['supplier_id']);
+            $warehouse = $this->resolveActiveWarehouse((int) ($data['warehouse_id'] ?? 0));
+            $order = $this->loadOrderForReceipt($data['purchase_order_id'] ?? null, (int) $data['supplier_id'], (int) $warehouse->id);
+            if ($order !== null) {
+                $this->assertReceiptDateNotBeforeOrder($order, $data['receipt_date'] ?? null);
+                if (! empty($data['branch_id']) && $order->branch_id !== null && (int) $data['branch_id'] !== (int) $order->branch_id) {
+                    throw new PurchaseRuleException('Cabang penerimaan harus sama dengan cabang pada PO.');
+                }
+            }
+
+            if (empty($data['branch_id'])) {
+                $data['branch_id'] = $order?->branch_id ?? $this->resolveBranchIdForWarehouse((int) $warehouse->id, $merchantId, $accessibleBranchIds);
+            }
+
+            $resolvedBranchId = isset($data['branch_id']) && $data['branch_id'] !== '' ? (int) $data['branch_id'] : null;
+            $this->assertWarehouseBranchLink((int) $warehouse->id, $resolvedBranchId);
+            $this->assertLocationAccessible((int) $warehouse->id, $resolvedBranchId, $accessibleBranchIds, $merchantId);
+
             // Defense-in-depth (IDOR/DoS guard): GR tanpa PO tidak boleh menyimpan purchase_order_item_id mentah.
             if ($order === null) {
                 $lines = array_map(static fn (array $line): array => array_merge($line, ['purchase_order_item_id' => null]), $lines);
@@ -475,10 +755,14 @@ class GoodsReceiptService
         });
     }
 
-    public function delete(GoodsReceipt $receipt): void
+    public function delete(GoodsReceipt|int $receipt): void
     {
-        DB::transaction(function () use ($receipt) {
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+
+        DB::transaction(function () use ($receipt, $merchantId, $accessibleBranchIds) {
             $receipt = $this->lock($receipt);
+            $this->assertReceiptAccessible($receipt, $accessibleBranchIds, $merchantId);
 
             if (! $receipt->status->isEditable()) {
                 throw new PurchaseRuleException('Hanya draft yang dapat dihapus. Penerimaan yang sudah diposting dibatalkan (void).');
@@ -492,11 +776,15 @@ class GoodsReceiptService
      * Posting: stok bertambah, HPP (moving average) diperbarui, qty diterima pada PO bertambah.
      * Seluruhnya satu transaksi: bila satu item gagal, tidak ada stok yang setengah berubah.
      */
-    public function post(GoodsReceipt $receipt): GoodsReceipt
+    public function post(GoodsReceipt|int $receipt): GoodsReceipt
     {
-        return DB::transaction(function () use ($receipt) {
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+
+        return DB::transaction(function () use ($receipt, $merchantId, $accessibleBranchIds) {
             // Baca ulang dengan kunci: dua klik "Posting" bersamaan tidak boleh sama-sama lolos.
             $receipt = $this->lock($receipt, withItems: true);
+            $this->assertReceiptAccessible($receipt, $accessibleBranchIds, $merchantId);
 
             if (! $receipt->status->canPost()) {
                 throw new PurchaseRuleException('Hanya penerimaan berstatus draft yang dapat diposting.');
@@ -505,6 +793,15 @@ class GoodsReceiptService
                 throw new PurchaseRuleException('Penerimaan tanpa item tidak dapat diposting.');
             }
 
+            if ($this->settings->get()->requirePo && $receipt->purchase_order_id === null) {
+                throw new PurchaseRuleException('Pengaturan mewajibkan penerimaan barang dibuat dari Purchase Order.');
+            }
+
+            // Re-validasi master aktif saat posting (guard terhadap perubahan master setelah draft disimpan).
+            $this->resolveActiveWarehouse((int) $receipt->warehouse_id);
+            $this->assertActiveSupplier((int) $receipt->supplier_id, $merchantId);
+            $this->assertActiveReceiptItems($receipt);
+
             // Pemeriksaan sisa PO yang MENENTUKAN: baris PO dikunci, sehingga dua penerimaan
             // yang diposting bersamaan tidak bisa sama-sama memakai sisa yang sama.
             $order = null;
@@ -512,7 +809,7 @@ class GoodsReceiptService
             if ($receipt->purchase_order_id !== null) {
                 $order = PurchaseOrder::query()->lockForUpdate()->findOrFail($receipt->purchase_order_id);
                 if (! $order->status->canReceive()) {
-                    throw new PurchaseRuleException('PO sudah tidak dapat menerima barang (status: ' . $order->status->label() . ').');
+                    throw new PurchaseRuleException('PO sudah tidak dapat menerima barang (status: '.$order->status->label().').');
                 }
                 $receivedByOrderItem = $this->assertWithinOrder($order, $receipt->items, lock: true);
             }
@@ -521,8 +818,8 @@ class GoodsReceiptService
             // berurutan, sehingga dua posting bersamaan tidak saling menunggu (deadlock).
             $items = $receipt->items->sortBy([['product_variant_id', 'asc'], ['id', 'asc']]);
 
-            $stockBatches = app(\Modules\Inventory\Services\StockBatchService::class);
-            $hasBatchTable = \Illuminate\Support\Facades\Schema::hasTable('stock_batches');
+            $stockBatches = app(StockBatchService::class);
+            $hasBatchTable = Schema::hasTable('stock_batches');
             $trackExpiryByVariant = $hasBatchTable
                 ? DB::table('product_variants as pv')
                     ->join('products as p', 'p.id', '=', 'pv.product_id')
@@ -532,10 +829,12 @@ class GoodsReceiptService
                     ->keyBy('id')
                 : collect();
 
+            $mutationTimestamp = $this->resolveMutationTimestamp($receipt->receipt_date);
+
             foreach ($items as $item) {
+                $itemBatches = $item->batches ?? collect();
                 $variantMeta = $trackExpiryByVariant->get($item->product_variant_id);
                 if ($variantMeta && ! empty($variantMeta->track_expiry)) {
-                    $itemBatches = $item->batches ?? collect();
                     if ($itemBatches->isEmpty() || $itemBatches->contains(fn ($b) => $b->expiry_date === null)) {
                         throw new PurchaseRuleException(
                             "Produk \"{$variantMeta->name}\" mewajibkan pencatatan batch & tanggal kedaluwarsa saat penerimaan."
@@ -543,9 +842,27 @@ class GoodsReceiptService
                     }
                 }
 
+                if ($itemBatches->isNotEmpty()) {
+                    $batchBaseSum = '0.0000';
+                    foreach ($itemBatches as $b) {
+                        if ($b->expiry_date !== null && $receipt->receipt_date !== null && $b->expiry_date->toDateString() < $receipt->receipt_date->toDateString()) {
+                            throw new PurchaseRuleException(
+                                "Tanggal kedaluwarsa batch ({$b->expiry_date->toDateString()}) sudah melewati tanggal penerimaan ({$receipt->receipt_date->toDateString()})."
+                            );
+                        }
+                        $batchBaseSum = bcadd($batchBaseSum, Numeric::roundHalfUp(Numeric::string($b->base_quantity, '0'), 4), 4);
+                    }
+                    $expectedBaseQty = Numeric::roundHalfUp(Numeric::string($item->base_quantity, '0'), 4);
+                    if (bccomp($batchBaseSum, $expectedBaseQty, 4) !== 0) {
+                        throw new PurchaseRuleException(
+                            "Total kuantitas dasar batch ({$batchBaseSum}) harus sama dengan kuantitas dasar item ({$expectedBaseQty})."
+                        );
+                    }
+                }
+
                 // unit_cost (per SATUAN DASAR) sudah memuat diskon, alokasi diskon header,
                 // dan pajak bila tax_in_cost; inilah yang memengaruhi moving average.
-                $this->stock->recordMutation(
+                $receiptMutation = $this->stock->recordMutation(
                     warehouseId: $receipt->warehouse_id,
                     productVariantId: $item->product_variant_id,
                     baseQuantity: (float) $item->base_quantity,
@@ -555,10 +872,11 @@ class GoodsReceiptService
                     referenceId: $receipt->id,
                     referenceNumber: $receipt->document_number,
                     notes: $receipt->notes,
+                    mutatedAt: $mutationTimestamp,
                 );
 
-                if ($hasBatchTable && ($item->batches ?? collect())->isNotEmpty()) {
-                    foreach ($item->batches as $batch) {
+                if ($hasBatchTable && $itemBatches->isNotEmpty()) {
+                    foreach ($itemBatches as $batch) {
                         $stockBatches->addBatch(
                             warehouseId: (int) $receipt->warehouse_id,
                             productVariantId: (int) $item->product_variant_id,
@@ -568,6 +886,7 @@ class GoodsReceiptService
                             unitCost: (float) $item->unit_cost,
                             goodsReceiptId: (int) $receipt->id,
                             notes: $batch->notes,
+                            stockMutationId: (int) $receiptMutation->id,
                         );
                     }
                 }
@@ -581,7 +900,7 @@ class GoodsReceiptService
                 'status' => DocumentStatus::Posted,
                 'posted_at' => now(),
                 'posted_by' => auth('merchant')->id(),
-            ])->save();
+            ])->saveQuietly();
 
             // Perbarui last_purchase_price pada katalog supplier (product_supplier) bila sudah terdaftar
             $productIdsByVariant = DB::table('product_variants')
@@ -615,10 +934,19 @@ class GoodsReceiptService
      * diterima pada PO dikurangi. Ditolak bila sudah difakturkan, atau bila pengembalian
      * membuat stok negatif sementara merchant tidak mengizinkannya (diputuskan StockService).
      */
-    public function void(GoodsReceipt $receipt, string $reason): GoodsReceipt
+    public function void(GoodsReceipt|int $receipt, string $reason): GoodsReceipt
     {
-        return DB::transaction(function () use ($receipt, $reason) {
+        $reason = trim($reason);
+        if (mb_strlen($reason) < 3) {
+            throw new PurchaseRuleException('Alasan pembatalan wajib diisi minimal 3 karakter.');
+        }
+
+        $merchantId = $this->requireMerchant();
+        $accessibleBranchIds = $this->accessibleBranchIds($merchantId);
+
+        return DB::transaction(function () use ($receipt, $reason, $merchantId, $accessibleBranchIds) {
             $receipt = $this->lock($receipt, withItems: true);
+            $this->assertReceiptAccessible($receipt, $accessibleBranchIds, $merchantId);
 
             if (! $receipt->status->canVoid()) {
                 throw new PurchaseRuleException('Hanya penerimaan yang sudah diposting yang dapat di-void.');
@@ -644,11 +972,11 @@ class GoodsReceiptService
             }
 
             $items = $receipt->items->sortBy([['product_variant_id', 'asc'], ['id', 'asc']]);
-            $stockBatches = app(\Modules\Inventory\Services\StockBatchService::class);
-            $hasBatchTable = \Illuminate\Support\Facades\Schema::hasTable('stock_batches');
+            $stockBatches = app(StockBatchService::class);
+            $hasBatchTable = Schema::hasTable('stock_batches');
 
             foreach ($items as $item) {
-                $this->stock->recordMutation(
+                $voidMutation = $this->stock->recordMutation(
                     warehouseId: $receipt->warehouse_id,
                     productVariantId: $item->product_variant_id,
                     baseQuantity: -(float) $item->base_quantity,
@@ -672,6 +1000,8 @@ class GoodsReceiptService
                             batchNumber: (string) $batch->batch_number,
                             baseQuantity: (float) $batch->base_quantity,
                             expiryDate: $batch->expiry_date->toDateString(),
+                            stockMutationId: (int) $voidMutation->id,
+                            reversedUnitCost: (float) $item->unit_cost,
                         );
                     }
                 }
@@ -686,14 +1016,25 @@ class GoodsReceiptService
                 'voided_at' => now(),
                 'voided_by' => auth('merchant')->id(),
                 'void_reason' => $reason,
-            ])->save();
+            ])->saveQuietly();
+
+            $productIds = DB::table('product_variants')
+                ->where('merchant_id', $receipt->merchant_id)
+                ->whereIn('id', $items->pluck('product_variant_id')->unique())
+                ->pluck('product_id')
+                ->map(fn ($id) => (int) $id)
+                ->unique()
+                ->values()
+                ->all();
+
+            $this->supplierCatalog->recalculateLastPurchasePrices((int) $receipt->supplier_id, $productIds);
 
             return $receipt;
         });
     }
 
-    /** PO harus terbuka dan milik supplier yang sama dengan penerimaan. */
-    private function loadOrderForReceipt(mixed $orderId, int $supplierId): ?PurchaseOrder
+    /** PO harus terbuka, milik supplier yang sama, dan menuju gudang yang sama dengan penerimaan. */
+    private function loadOrderForReceipt(mixed $orderId, int $supplierId, int $warehouseId): ?PurchaseOrder
     {
         if ($orderId === null || $orderId === '') {
             return null;
@@ -708,6 +1049,9 @@ class GoodsReceiptService
         }
         if ((int) $order->supplier_id !== $supplierId) {
             throw new PurchaseRuleException('Supplier penerimaan harus sama dengan supplier pada PO.');
+        }
+        if ((int) $order->warehouse_id !== $warehouseId) {
+            throw new PurchaseRuleException('Gudang penerimaan harus sama dengan gudang tujuan pada PO.');
         }
 
         return $order;
@@ -737,7 +1081,7 @@ class GoodsReceiptService
     /**
      * Pastikan setiap baris merujuk item PO yang benar dan total per item PO tidak melebihi sisa.
      *
-     * @param  iterable<array<string,mixed>|\Modules\Purchase\Models\GoodsReceiptItem> $items
+     * @param  iterable<array<string,mixed>|GoodsReceiptItem>  $items
      * @return array<int,string> id item PO => total qty satuan dasar yang diminta
      */
     private function assertWithinOrder(PurchaseOrder $order, iterable $items, bool $lock): array
@@ -762,6 +1106,41 @@ class GoodsReceiptService
                 throw new PurchaseRuleException("Produk pada baris tidak sesuai dengan item PO #{$orderItemId}.");
             }
 
+            if ($this->settings->get()->blockInvoiceOnVarianceExceeded) {
+                $poBaseQty = Numeric::string($orderItem->base_quantity, '0');
+                $poSubtotal = Numeric::string($orderItem->subtotal, '0');
+                $poConv = Numeric::string($orderItem->conversion_rate, '1');
+                $poBasePrice = bccomp($poBaseQty, '0', 4) > 0
+                    ? bcdiv($poSubtotal, $poBaseQty, 10)
+                    : (bccomp($poConv, '0', 6) > 0
+                        ? bcdiv(Numeric::string($orderItem->unit_price, '0'), $poConv, 10)
+                        : Numeric::string($orderItem->unit_price, '0'));
+
+                $grBaseQty = Numeric::string(data_get($item, 'base_quantity'), '0');
+                $grSubtotal = Numeric::string(data_get($item, 'subtotal'), '0');
+                $grConv = Numeric::string(data_get($item, 'conversion_rate', '1'), '1');
+                $grUnitPrice = Numeric::string(data_get($item, 'unit_price', '0'), '0');
+                $grBasePrice = bccomp($grBaseQty, '0', 4) > 0
+                    ? bcdiv($grSubtotal, $grBaseQty, 10)
+                    : (bccomp($grConv, '0', 6) > 0
+                        ? bcdiv($grUnitPrice, $grConv, 10)
+                        : $grUnitPrice);
+
+                $diff = bcsub($grBasePrice, $poBasePrice, 10);
+                if (bccomp($diff, '0', 4) !== 0) {
+                    $absDiff = bccomp($diff, '0', 10) < 0 ? bcmul($diff, '-1', 10) : $diff;
+                    $pct = bccomp($poBasePrice, '0', 10) > 0
+                        ? bcdiv(bcmul($absDiff, '100', 10), $poBasePrice, 4)
+                        : '100.0000';
+                    $tolerance = $this->settings->get()->priceVarianceTolerancePercent;
+                    if (bccomp($pct, $tolerance, 4) > 0) {
+                        throw new PurchaseRuleException(
+                            "Harga penerimaan pada item PO #{$orderItem->id} melebihi batas toleransi varians harga terhadap PO ({$tolerance}%)."
+                        );
+                    }
+                }
+            }
+
             $requested[$orderItem->id] = bcadd($requested[$orderItem->id] ?? '0', (string) data_get($item, 'base_quantity'), 4);
         }
 
@@ -775,7 +1154,7 @@ class GoodsReceiptService
     }
 
     /**
-     * @param  iterable<\Modules\Purchase\Models\GoodsReceiptItem> $items
+     * @param  iterable<GoodsReceiptItem>  $items
      * @return array<int,string>
      */
     private function sumByOrderItem(iterable $items): array
@@ -795,9 +1174,9 @@ class GoodsReceiptService
      * Simpan pecahan batch/expiry per baris item GR (mendukung multi-expiry per item).
      * Nomor batch di-generate otomatis jika kosong (mis. GR-202611-0001-L1-B1).
      */
-    private function syncItemBatches(GoodsReceipt $receipt, \Illuminate\Support\Collection $createdItems, array $rawLines): void
+    private function syncItemBatches(GoodsReceipt $receipt, Collection $createdItems, array $rawLines): void
     {
-        if (! \Illuminate\Support\Facades\Schema::hasTable('goods_receipt_item_batches')) {
+        if (! Schema::hasTable('goods_receipt_item_batches')) {
             return;
         }
 
@@ -807,14 +1186,16 @@ class GoodsReceiptService
                 continue;
             }
 
-            $sumUnitQty = '0.0000';
-            $sumBaseQty = '0.0000';
-            $itemBaseQty = number_format((float) $item->base_quantity, 4, '.', '');
             $batchList = array_values($rawBatches);
             $lastIdx = count($batchList) - 1;
-            $records = [];
+            $itemUnitQty = Numeric::roundHalfUp(Numeric::string($item->unit_quantity, '0'), 4);
+            $itemBaseQty = Numeric::roundHalfUp(Numeric::string($item->base_quantity, '0'), 4);
+            $convRate = Numeric::string($item->conversion_rate, '1');
+
+            $sumUnitQty = '0.0000';
+            $validated = [];
             foreach ($batchList as $batchIdx => $b) {
-                $unitQty = number_format((float) ($b['unit_quantity'] ?? 0), 4, '.', '');
+                $unitQty = Numeric::roundHalfUp(Numeric::string($b['unit_quantity'] ?? 0, '0'), 4);
                 if (bccomp($unitQty, '0', 4) <= 0) {
                     throw new PurchaseRuleException('Kuantitas setiap batch harus lebih besar dari 0.');
                 }
@@ -825,45 +1206,404 @@ class GoodsReceiptService
                     $batchNo = sprintf('%s-L%d-B%d', $receipt->document_number, $lineIdx + 1, $batchIdx + 1);
                 }
 
-                // Pastikan SUM(batches.base_quantity) persis sama dengan item.base_quantity (anti drift pembulatan)
-                if ($batchIdx === $lastIdx) {
-                    $baseQty = bcsub($itemBaseQty, $sumBaseQty, 4);
-                    if (bccomp($baseQty, '0', 4) <= 0) {
-                        $baseQty = number_format((float) bcmul($unitQty, (string) $item->conversion_rate, 10), 4, '.', '');
-                    }
-                } else {
-                    $baseQty = number_format((float) bcmul($unitQty, (string) $item->conversion_rate, 10), 4, '.', '');
+                $expiryDate = ! empty($b['expiry_date'])
+                    ? Carbon::parse($b['expiry_date'])->toDateString()
+                    : null;
+                if ($expiryDate !== null && $receipt->receipt_date !== null && $expiryDate < $receipt->receipt_date->toDateString()) {
+                    throw new PurchaseRuleException(
+                        "Tanggal kedaluwarsa batch ({$expiryDate}) pada baris #".($lineIdx + 1)." sudah melewati tanggal penerimaan ({$receipt->receipt_date->toDateString()})."
+                    );
                 }
-                $sumBaseQty = bcadd($sumBaseQty, $baseQty, 4);
 
-                $records[] = [
+                $validated[] = [
                     'batch_number' => $batchNo,
-                    'expiry_date' => ! empty($b['expiry_date']) ? $b['expiry_date'] : null,
+                    'expiry_date' => $expiryDate,
                     'unit_quantity' => $unitQty,
-                    'base_quantity' => $baseQty,
                     'notes' => isset($b['notes']) && trim((string) $b['notes']) !== '' ? trim((string) $b['notes']) : null,
                 ];
             }
 
-            $itemUnitQty = number_format((float) $item->unit_quantity, 4, '.', '');
             if (bccomp($sumUnitQty, $itemUnitQty, 4) !== 0) {
                 throw new PurchaseRuleException(
-                    "Total kuantitas batch ({$sumUnitQty}) pada baris #" . ($lineIdx + 1) . " harus sama dengan kuantitas diterima ({$itemUnitQty})."
+                    "Total kuantitas batch ({$sumUnitQty}) pada baris #".($lineIdx + 1)." harus sama dengan kuantitas diterima ({$itemUnitQty})."
                 );
+            }
+
+            $sumBaseQty = '0.0000';
+            $records = [];
+            foreach ($validated as $batchIdx => $b) {
+                if ($batchIdx === $lastIdx) {
+                    $baseQty = bcsub($itemBaseQty, $sumBaseQty, 4);
+                    if (bccomp($baseQty, '0', 4) <= 0) {
+                        throw new PurchaseRuleException(
+                            'Pembulatan kuantitas batch pada baris #'.($lineIdx + 1).' tidak valid (melebihi kuantitas dasar item).'
+                        );
+                    }
+                } else {
+                    $baseQty = Numeric::roundHalfUp(bcmul($b['unit_quantity'], $convRate, 10), 4);
+                    if (bccomp($baseQty, '0', 4) <= 0) {
+                        throw new PurchaseRuleException(
+                            'Kuantitas dasar batch pada baris #'.($lineIdx + 1).' harus lebih besar dari 0.'
+                        );
+                    }
+                }
+
+                $sumBaseQty = bcadd($sumBaseQty, $baseQty, 4);
+                $records[] = array_merge($b, ['base_quantity' => $baseQty]);
             }
 
             $item->batches()->createMany($records);
         }
     }
 
-    /** Kunci baris dan baca ulang (status model dari pemanggil bisa sudah basi). */
-    private function lock(GoodsReceipt $receipt, bool $withItems = false): GoodsReceipt
+    /** Verifikasi gudang aktif milik merchant saat ini (defense-in-depth di level service). */
+    private function resolveActiveWarehouse(int $warehouseId): object
     {
-        $query = GoodsReceipt::query()->lockForUpdate();
-        if ($withItems) {
-            $query->with(\Illuminate\Support\Facades\Schema::hasTable('goods_receipt_item_batches') ? ['items.batches'] : ['items']);
+        $merchantId = $this->requireMerchant();
+
+        $columns = Schema::hasColumn('warehouses', 'branch_id')
+            ? ['id', 'branch_id']
+            : ['id'];
+
+        $warehouse = DB::table('warehouses')
+            ->where('merchant_id', $merchantId)
+            ->where('id', $warehouseId)
+            ->where('is_active', true)
+            ->whereNull('deleted_at')
+            ->first($columns);
+
+        if (! $warehouse) {
+            throw new PurchaseRuleException('Gudang tidak ditemukan atau tidak aktif.');
         }
 
-        return $query->findOrFail($receipt->getKey());
+        return $warehouse;
+    }
+
+    private function assertActiveSupplier(int $supplierId, int $merchantId): void
+    {
+        $exists = DB::table('suppliers')
+            ->where('merchant_id', $merchantId)
+            ->where('id', $supplierId)
+            ->where('is_active', true)
+            ->whereNull('deleted_at')
+            ->exists();
+
+        if (! $exists) {
+            throw new PurchaseRuleException('Supplier tidak ditemukan atau tidak aktif.');
+        }
+    }
+
+    private function assertActiveReceiptItems(GoodsReceipt $receipt): void
+    {
+        $variantIds = $receipt->items->pluck('product_variant_id')->unique()->values()->all();
+        if ($variantIds === []) {
+            return;
+        }
+
+        $query = DB::table('product_variants as pv')
+            ->join('products as p', 'p.id', '=', 'pv.product_id')
+            ->where('pv.merchant_id', $receipt->merchant_id)
+            ->where('p.merchant_id', $receipt->merchant_id)
+            ->whereIn('pv.id', $variantIds)
+            ->where('pv.is_active', true)
+            ->whereNull('pv.deleted_at')
+            ->where('p.is_active', true)
+            ->whereNull('p.deleted_at')
+            ->whereIn('p.type', ['product', 'raw_material', 'semi_finished'])
+            ->where('p.track_stock', true);
+
+        if (Schema::hasColumn('products', 'can_be_purchased')) {
+            $query->where('p.can_be_purchased', true);
+        }
+
+        $validVariantCount = $query->count();
+        if ($validVariantCount !== count($variantIds)) {
+            throw new PurchaseRuleException('Sebagian produk atau varian pada penerimaan ini sudah tidak aktif atau tidak lagi melacak stok.');
+        }
+    }
+
+    private function resolveMutationTimestamp(mixed $receiptDate): Carbon
+    {
+        if (! $receiptDate instanceof Carbon) {
+            return now();
+        }
+
+        if ($receiptDate->isToday()) {
+            return now();
+        }
+
+        return $receiptDate->copy()->setTimeFrom(now());
+    }
+
+    private function assertReceiptDateNotBeforeOrder(PurchaseOrder $order, mixed $receiptDate): void
+    {
+        if (! $order->order_date || ! $receiptDate) {
+            return;
+        }
+
+        $recDate = Carbon::parse($receiptDate)->toDateString();
+        $ordDate = $order->order_date->toDateString();
+
+        if ($recDate < $ordDate) {
+            throw new PurchaseRuleException(
+                "Tanggal penerimaan ({$recDate}) tidak boleh sebelum tanggal Purchase Order ({$ordDate})."
+            );
+        }
+    }
+
+    /** Kunci baris dan baca ulang (status model dari pemanggil bisa sudah basi). */
+    private function lock(GoodsReceipt|int $receipt, bool $withItems = false): GoodsReceipt
+    {
+        $id = $receipt instanceof GoodsReceipt ? $receipt->getKey() : $receipt;
+        $query = GoodsReceipt::query()->lockForUpdate();
+        if ($withItems) {
+            $query->with(Schema::hasTable('goods_receipt_item_batches') ? ['items.batches'] : ['items']);
+        }
+
+        return $query->findOrFail($id);
+    }
+
+    private function requireMerchant(): int
+    {
+        $id = MerchantContext::id();
+        abort_unless($id !== null, 403, 'Merchant context is required.');
+
+        return (int) $id;
+    }
+
+    private function assertWarehouseBranchLink(int $warehouseId, mixed $branchId): void
+    {
+        if ($branchId === null || $branchId === '') {
+            return;
+        }
+
+        $merchantId = $this->requireMerchant();
+        if (! Schema::hasTable('branch_warehouses')) {
+            return;
+        }
+
+        $hasAnyLinks = DB::table('branch_warehouses')
+            ->where('merchant_id', $merchantId)
+            ->where('is_active', true)
+            ->exists();
+        if (! $hasAnyLinks) {
+            return;
+        }
+
+        $linked = DB::table('branch_warehouses as bw')
+            ->join('branches as b', 'b.id', '=', 'bw.branch_id')
+            ->where('bw.merchant_id', $merchantId)
+            ->where('b.merchant_id', $merchantId)
+            ->where('bw.warehouse_id', $warehouseId)
+            ->where('bw.branch_id', (int) $branchId)
+            ->where('bw.is_active', true)
+            ->where('b.is_active', true)
+            ->whereNull('b.deleted_at')
+            ->exists();
+
+        if (! $linked) {
+            throw ValidationException::withMessages([
+                'branch_id' => 'Cabang tidak aktif atau tidak terhubung dengan gudang yang dipilih.',
+            ]);
+        }
+    }
+
+    /**
+     * @return array<int, int>|null null = akses semua cabang
+     */
+    private function accessibleBranchIds(int $merchantId): ?array
+    {
+        $user = auth()->guard('merchant')->user() ?? auth()->user();
+        if (! $user) {
+            return null;
+        }
+
+        if ($this->isOwnerUser($user) || (bool) ($user->is_all_branches ?? false)) {
+            return null;
+        }
+
+        if (! Schema::hasTable('user_branches')) {
+            return null;
+        }
+
+        return DB::table('user_branches')
+            ->where('merchant_id', $merchantId)
+            ->where('user_id', $user->id)
+            ->pluck('branch_id')
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    private function isOwnerUser(mixed $user): bool
+    {
+        if (! $user) {
+            return false;
+        }
+
+        if ((bool) ($user->is_owner ?? false)) {
+            return true;
+        }
+
+        if (Schema::hasTable('roles') && Schema::hasTable('model_has_roles') && method_exists($user, 'hasRole')) {
+            return (bool) $user->hasRole('owner');
+        }
+
+        return false;
+    }
+
+    /** @param  array<int, int>|null  $accessibleBranchIds */
+    private function applyBranchScope($query, ?array $accessibleBranchIds, int $merchantId, string $alias = 'goods_receipts'): void
+    {
+        if ($accessibleBranchIds === null) {
+            return;
+        }
+
+        if ($accessibleBranchIds === []) {
+            $query->whereRaw('1 = 0');
+
+            return;
+        }
+
+        $query->where(function ($scope) use ($accessibleBranchIds, $merchantId, $alias) {
+            $scope->whereIn("{$alias}.branch_id", $accessibleBranchIds)
+                ->orWhere(function ($whScope) use ($accessibleBranchIds, $merchantId, $alias) {
+                    $whScope->whereNull("{$alias}.branch_id")
+                        ->whereExists(function ($bw) use ($accessibleBranchIds, $merchantId, $alias) {
+                            $bw->selectRaw('1')
+                                ->from('branch_warehouses as bw')
+                                ->whereColumn('bw.warehouse_id', "{$alias}.warehouse_id")
+                                ->where('bw.merchant_id', $merchantId)
+                                ->where('bw.is_active', true)
+                                ->whereIn('bw.branch_id', $accessibleBranchIds);
+                        });
+                });
+        });
+    }
+
+    /** @param  array<int, int>|null  $accessibleBranchIds */
+    private function assertReceiptAccessible(GoodsReceipt $receipt, ?array $accessibleBranchIds, int $merchantId): void
+    {
+        if ($accessibleBranchIds === null) {
+            return;
+        }
+
+        if ($accessibleBranchIds === []) {
+            abort(403, 'Anda tidak memiliki akses ke cabang pada penerimaan barang ini.');
+        }
+
+        if ($receipt->branch_id !== null) {
+            abort_unless(
+                in_array((int) $receipt->branch_id, $accessibleBranchIds, true),
+                403,
+                'Anda tidak memiliki akses ke penerimaan barang cabang lain.',
+            );
+
+            return;
+        }
+
+        if (! Schema::hasTable('branch_warehouses')) {
+            abort(403, 'Anda tidak memiliki akses ke penerimaan barang gudang lain.');
+        }
+
+        $allowedViaWarehouse = DB::table('branch_warehouses')
+            ->where('merchant_id', $merchantId)
+            ->where('warehouse_id', (int) $receipt->warehouse_id)
+            ->where('is_active', true)
+            ->whereIn('branch_id', $accessibleBranchIds)
+            ->exists();
+
+        abort_unless($allowedViaWarehouse, 403, 'Anda tidak memiliki akses ke penerimaan barang gudang lain.');
+    }
+
+    /** @param  array<int, int>|null  $accessibleBranchIds */
+    private function assertLocationAccessible(int $warehouseId, ?int $branchId, ?array $accessibleBranchIds, int $merchantId): void
+    {
+        if ($accessibleBranchIds === null) {
+            return;
+        }
+
+        if ($accessibleBranchIds === []) {
+            abort(403, 'Anda tidak memiliki akses ke cabang/gudang ini.');
+        }
+
+        if ($branchId !== null) {
+            abort_unless(
+                in_array($branchId, $accessibleBranchIds, true),
+                403,
+                'Anda tidak memiliki akses ke cabang ini.',
+            );
+        }
+
+        if (! Schema::hasTable('branch_warehouses')) {
+            return;
+        }
+
+        $allowedWarehouse = DB::table('branch_warehouses')
+            ->where('merchant_id', $merchantId)
+            ->where('warehouse_id', $warehouseId)
+            ->where('is_active', true)
+            ->whereIn('branch_id', $accessibleBranchIds)
+            ->exists();
+
+        abort_unless($allowedWarehouse, 403, 'Anda tidak memiliki akses ke gudang ini.');
+    }
+
+    /** @param  array<int, int>|null  $accessibleBranchIds */
+    private function resolveBranchIdForWarehouse(int $warehouseId, int $merchantId, ?array $accessibleBranchIds = null): ?int
+    {
+        if (Schema::hasTable('branch_warehouses')) {
+            $hasIsPrimary = Schema::hasColumn('branch_warehouses', 'is_primary');
+            $cols = ['bw.branch_id'];
+            if ($hasIsPrimary) {
+                $cols[] = 'bw.is_primary';
+            }
+
+            $query = DB::table('branch_warehouses as bw')
+                ->join('branches as b', 'b.id', '=', 'bw.branch_id')
+                ->where('bw.merchant_id', $merchantId)
+                ->where('b.merchant_id', $merchantId)
+                ->where('bw.warehouse_id', $warehouseId)
+                ->where('bw.is_active', true)
+                ->where('b.is_active', true)
+                ->whereNull('b.deleted_at');
+
+            if ($hasIsPrimary) {
+                $query->orderByDesc('bw.is_primary');
+            }
+            $rows = $query->orderBy('bw.branch_id')->get($cols);
+
+            if ($rows->count() === 1) {
+                return (int) $rows[0]->branch_id;
+            }
+
+            if ($rows->count() > 1) {
+                if ($accessibleBranchIds !== null) {
+                    $filtered = $rows->filter(fn ($r) => in_array((int) $r->branch_id, $accessibleBranchIds, true))->values();
+                    if ($filtered->count() === 1) {
+                        return (int) $filtered[0]->branch_id;
+                    }
+                }
+
+                if ($hasIsPrimary) {
+                    $primaries = $rows->filter(fn ($r) => (bool) $r->is_primary)->values();
+                    if ($primaries->count() === 1) {
+                        return (int) $primaries[0]->branch_id;
+                    }
+                }
+            }
+        }
+
+        if (Schema::hasColumn('warehouses', 'branch_id')) {
+            $branchId = DB::table('warehouses')
+                ->where('merchant_id', $merchantId)
+                ->where('id', $warehouseId)
+                ->value('branch_id');
+
+            return $branchId !== null ? (int) $branchId : null;
+        }
+
+        return null;
     }
 }

@@ -7,10 +7,10 @@ use Illuminate\Http\Request;
 use Modules\Core\Abstracts\BaseController;
 use Modules\User\Http\Requests\ResetPasswordRequest;
 use Modules\User\Http\Requests\StoreUserRequest;
+use Modules\User\Http\Requests\UpdateUserPosPinRequest;
 use Modules\User\Http\Requests\UpdateUserRequest;
-use Modules\User\Transformers\UserResource;
-use Modules\User\Models\User;
 use Modules\User\Services\UserService;
+use Modules\User\Transformers\UserResource;
 
 class UserController extends BaseController
 {
@@ -20,53 +20,84 @@ class UserController extends BaseController
 
     public function index(Request $request): JsonResponse
     {
-        $users = $this->userService->list(
-            $request->only(['search', 'is_active', 'role', 'per_page'])
+        $nestedFilters = is_array($request->input('filter')) ? $request->input('filter') : [];
+        $filters = array_merge(
+            $request->only(['search', 'is_active', 'role', 'branch_id', 'sort', 'per_page']),
+            array_intersect_key($nestedFilters, array_flip(['search', 'is_active', 'role', 'branch_id']))
         );
 
-        return $this->success(
-            UserResource::collection($users)
-                        ->response()
-                        ->getData(true)
-        );
+        $paginator = $this->userService->list($filters);
+
+        return response()->json([
+            'success' => true,
+            'data' => UserResource::collection($paginator->items())->resolve($request),
+            'meta' => [
+                'current_page' => $paginator->currentPage(),
+                'per_page' => $paginator->perPage(),
+                'total' => $paginator->total(),
+                'last_page' => $paginator->lastPage(),
+                'quota' => $this->userService->quotaSummary(),
+            ],
+        ]);
     }
 
-    public function show(User $user): JsonResponse
+    public function roleOptions(): JsonResponse
     {
+        return $this->success($this->userService->roleOptions());
+    }
+
+    public function show(Request $request, int $user): JsonResponse
+    {
+        $model = $this->userService->findOrFail($user);
+
         return $this->success(
-            new UserResource($user->load(['roles', 'branches']))
+            UserResource::make($model)->resolve($request)
         );
     }
 
     public function store(StoreUserRequest $request): JsonResponse
     {
-        $user = $this->userService->create($request->validated());
+        $model = $this->userService->create($request->validated());
 
-        return $this->created(new UserResource($user));
+        return $this->created(
+            UserResource::make($model)->resolve($request),
+            'Staf berhasil ditambahkan.'
+        );
     }
 
-    public function update(
-        UpdateUserRequest $request,
-        User $user
-    ): JsonResponse {
-        $user = $this->userService->update($user, $request->validated());
+    public function update(UpdateUserRequest $request, int $user): JsonResponse
+    {
+        $model = $this->userService->update($user, $request->validated());
 
-        return $this->success(new UserResource($user));
+        return $this->success(
+            UserResource::make($model)->resolve($request),
+            'Data staf berhasil diperbarui.'
+        );
     }
 
-    public function destroy(User $user): JsonResponse
+    public function destroy(int $user): JsonResponse
     {
         $this->userService->delete($user);
 
         return $this->noContent();
     }
 
-    public function resetPassword(
-        ResetPasswordRequest $request,
-        User $user
-    ): JsonResponse {
-        $this->userService->resetPassword($user, $request->password);
+    public function resetPassword(ResetPasswordRequest $request, int $user): JsonResponse
+    {
+        $this->userService->resetPassword($user, (string) $request->validated('password'));
 
-        return $this->success(null, 'Password reset successfully.');
+        return $this->success(null, 'Password staf berhasil direset.');
+    }
+
+    public function updatePosPin(UpdateUserPosPinRequest $request, int $user): JsonResponse
+    {
+        $model = $this->userService->updatePosPin($user, $request->validated());
+
+        return $this->success(
+            UserResource::make($model)->resolve($request),
+            $model->pos_pin_enabled
+                ? 'PIN POS staf berhasil diaktifkan.'
+                : 'PIN POS staf berhasil dinonaktifkan.'
+        );
     }
 }

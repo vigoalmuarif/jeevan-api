@@ -1,15 +1,22 @@
 <?php
+
 // Modules/Merchant/Services/MerchantModuleResolver.php
 
 namespace Modules\Merchant\Services;
 
-use Modules\Core\Abstracts\BaseService;
-use Modules\Merchant\Models\{Merchant, MerchantModule, MerchantAddon};
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Modules\Core\Abstracts\BaseService;
+use Modules\Merchant\Models\Merchant;
+use Modules\Merchant\Models\MerchantAddon;
+use Modules\Merchant\Models\MerchantModule;
 
 class MerchantModuleResolver extends BaseService
 {
+    public function __construct(
+        private readonly ModuleEntitlementService $entitlementService
+    ) {}
+
     /**
      * Sinkronisasi merchant_modules dari 3 sumber dengan prioritas: plan > package > addon
      */
@@ -18,7 +25,7 @@ class MerchantModuleResolver extends BaseService
         DB::transaction(function () use ($merchant) {
             $subscription = $merchant->activeSubscription;
 
-            if (!$subscription) {
+            if (! $subscription) {
                 // Tidak ada subscription aktif → nonaktifkan semua module
                 MerchantModule::where('merchant_id', $merchant->id)
                     ->where('is_active', true)
@@ -45,7 +52,7 @@ class MerchantModuleResolver extends BaseService
             $addonModuleIds = MerchantAddon::query()
                 ->where('merchant_id', $merchant->id)
                 ->where('is_active', true)
-                ->whereHas('addon', fn($q) => $q->where('type', 'module'))
+                ->whereHas('addon', fn ($q) => $q->where('type', 'module'))
                 ->with('addon')
                 ->get()
                 ->pluck('addon.module_id')
@@ -66,12 +73,14 @@ class MerchantModuleResolver extends BaseService
             $this->upsertModules($merchant, $packageModuleIds, 'package', exceptSources: ['plan']);
             $this->upsertModules($merchant, $addonModuleIds, 'addon', exceptSources: ['plan', 'package']);
         });
+
+        $this->entitlementService->clearCache($merchant);
     }
 
     private function upsertModules(Merchant $merchant, Collection $moduleIds, string $source, array $exceptSources = []): void
     {
         foreach ($moduleIds as $moduleId) {
-            if (!empty($exceptSources)) {
+            if (! empty($exceptSources)) {
                 $existsWithHigherPriority = MerchantModule::where('merchant_id', $merchant->id)
                     ->where('module_id', $moduleId)
                     ->whereIn('source', $exceptSources)

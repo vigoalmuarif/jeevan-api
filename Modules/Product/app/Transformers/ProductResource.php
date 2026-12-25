@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Product\Transformers;
 
 use Illuminate\Http\Request;
@@ -56,6 +58,16 @@ class ProductResource extends JsonResource
             'can_be_sold' => (bool) $this->can_be_sold,
             'can_be_purchased' => (bool) ($this->can_be_purchased ?? true),
             'is_taxable' => (bool) $this->is_taxable,
+            'tax_id' => $this->tax_id !== null ? (int) $this->tax_id : null,
+            'tax' => $this->whenLoaded('tax', fn () => $this->tax ? [
+                'id' => (int) $this->tax->id,
+                'code' => (string) $this->tax->code,
+                'name' => (string) $this->tax->name,
+                'rate' => (float) $this->tax->rate,
+                'type' => (string) $this->tax->type,
+                'scope' => (string) $this->tax->scope,
+                'is_active' => (bool) $this->tax->is_active,
+            ] : null),
             'tax_rate' => $this->tax_rate,
             'min_stock' => $this->min_stock,
             'weight' => $this->weight,
@@ -67,11 +79,11 @@ class ProductResource extends JsonResource
                 'sort_order' => $image->sort_order,
             ])),
             'units' => $this->whenLoaded('unitConversions', fn () => $this->unitConversions->map(fn ($conversion) => [
-                'unit' => [
+                'unit' => $conversion->unit ? [
                     'id' => $conversion->unit->id,
                     'name' => $conversion->unit->name,
                     'code' => $conversion->unit->code,
-                ],
+                ] : null,
                 'conversion_value' => $conversion->conversion_value,
                 'is_base' => (bool) $conversion->is_base,
             ])),
@@ -81,35 +93,41 @@ class ProductResource extends JsonResource
                 'name' => $variant->name,
                 'is_default' => (bool) $variant->is_default,
                 'is_active' => (bool) $variant->is_active,
-                'images' => $variant->images->map(fn ($image) => [
-                    'id' => $image->id,
-                    'url' => Storage::disk('public')->url($image->path),
-                    'original_name' => $image->original_name,
-                    'sort_order' => $image->sort_order,
-                ]),
-                'units' => $variant->units->map(fn ($variantUnit) => [
-                    'id' => $variantUnit->id,
-                    'unit' => [
-                        'id' => $variantUnit->unit->id,
-                        'name' => $variantUnit->unit->name,
-                        'code' => $variantUnit->unit->code,
-                    ],
-                    'conversion_value' => $variantUnit->conversion_value,
-                    'is_base' => (bool) $variantUnit->is_base,
-                    'barcode' => $variantUnit->barcode,
-                    'cost' => $variantUnit->cost,
-                    'default_price' => $variantUnit->default_price,
-                    'prices' => $variantUnit->prices->map(fn ($price) => [
-                        'id' => $price->id,
-                        'price_list_id' => $price->price_list_id,
-                        'branch_id' => $price->branch_id,
-                        'min_qty' => $price->min_qty,
-                        'price' => $price->price,
-                        'pricing_mode' => $price->pricing_mode,
-                        'reason' => $price->reason,
-                        'is_active' => (bool) $price->is_active,
-                    ]),
-                ]),
+                'images' => $variant->relationLoaded('images')
+                    ? $variant->images->map(fn ($image) => [
+                        'id' => $image->id,
+                        'url' => Storage::disk('public')->url($image->path),
+                        'original_name' => $image->original_name,
+                        'sort_order' => $image->sort_order,
+                    ])
+                    : [],
+                'units' => $variant->relationLoaded('units')
+                    ? $variant->units->map(fn ($variantUnit) => [
+                        'id' => $variantUnit->id,
+                        'unit' => $variantUnit->unit ? [
+                            'id' => $variantUnit->unit->id,
+                            'name' => $variantUnit->unit->name,
+                            'code' => $variantUnit->unit->code,
+                        ] : null,
+                        'conversion_value' => $variantUnit->conversion_value,
+                        'is_base' => (bool) $variantUnit->is_base,
+                        'barcode' => $variantUnit->barcode,
+                        'cost' => $variantUnit->cost,
+                        'default_price' => $variantUnit->default_price,
+                        'prices' => $variantUnit->relationLoaded('prices')
+                            ? $variantUnit->prices->map(fn ($price) => [
+                                'id' => $price->id,
+                                'price_list_id' => $price->price_list_id,
+                                'branch_id' => $price->branch_id,
+                                'min_qty' => $price->min_qty,
+                                'price' => $price->price,
+                                'pricing_mode' => $price->pricing_mode,
+                                'reason' => $price->reason,
+                                'is_active' => (bool) $price->is_active,
+                            ])
+                            : [],
+                    ])
+                    : [],
             ])),
             'created_at' => $this->created_at,
             'updated_at' => $this->updated_at,

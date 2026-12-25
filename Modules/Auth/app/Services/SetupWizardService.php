@@ -3,16 +3,24 @@
 namespace Modules\Auth\Services;
 
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Modules\Core\Abstracts\BaseService;
-use Modules\Core\Traits\ApiResponse;
-use Modules\Merchant\Models\{Merchant, Plan, IndustryPackage, Subscription, MerchantIndustryPackage};
-use Illuminate\Support\Facades\{DB, Hash};
-use Modules\Operational\Services\BranchService;
-use Modules\Operational\Services\RegionalService;
-use Modules\Operational\Services\WarehouseService;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Services\DocumentNumberSeriesService;
+use Modules\Core\Services\PaymentMethodService;
+use Modules\Core\Services\ReasonCodeService;
+use Modules\Core\Services\TaxService;
+use Modules\Core\Traits\ApiResponse;
+use Modules\Merchant\Models\IndustryPackage;
+use Modules\Merchant\Models\Merchant;
+use Modules\Merchant\Models\MerchantIndustryPackage;
+use Modules\Merchant\Models\Plan;
+use Modules\Merchant\Models\Subscription;
 use Modules\Merchant\Services\MerchantModuleResolver;
 use Modules\Merchant\Services\MerchantService;
+use Modules\Operational\Services\BranchService;
+use Modules\Operational\Services\RegionalService;
 use Modules\Permission\Services\RoleService;
 use Modules\User\Services\UserService;
 use Spatie\Permission\PermissionRegistrar;
@@ -22,28 +30,30 @@ class SetupWizardService extends BaseService
     use ApiResponse;
 
     private const TRIAL_DAYS = 14;
-    private const TRIAL_PLAN_CODE = 'pro';
 
+    private const TRIAL_PLAN_CODE = 'pro';
 
     public function __construct(
         private readonly MerchantModuleResolver $moduleResolver,
         private readonly MerchantService $merchantService,
-        private readonly BranchService $branchService, 
+        private readonly BranchService $branchService,
         private readonly RegionalService $regionalService,
-        private readonly WarehouseService $warehouseService,
         private readonly RoleService $roleService,
         private readonly UserService $userService,
+        private readonly TaxService $taxService,
+        private readonly PaymentMethodService $paymentMethodService,
+        private readonly ReasonCodeService $reasonCodeService,
+        private readonly DocumentNumberSeriesService $documentNumberSeriesService,
     ) {}
 
     public function setup(array $data): Merchant
     {
         return DB::transaction(function () use ($data) {
             $user = request()->user('merchant');
-    
-            if($user->merchant_id){
-                throw new AuthorizationException("Whopps! satu akun gak boleh lebih dari satu merchant yaa, silahkan daftar dengan akun yang berbeda 🙏");
-            }
 
+            if ($user->merchant_id) {
+                throw new AuthorizationException('Whopps! satu akun gak boleh lebih dari satu merchant yaa, silahkan daftar dengan akun yang berbeda 🙏');
+            }
 
             // 1. Buat Merchant
             $merchant = $this->merchantService->create($data);
@@ -51,8 +61,8 @@ class SetupWizardService extends BaseService
             // 2. Set MerchantContext
             MerchantContext::set($merchant);
             app(PermissionRegistrar::class)->setPermissionsTeamId($merchant->id);
-            
-            // 3. Buat regional, gudang, dan cabang default yang saling terhubung.
+
+            // 3. Buat regional dan cabang utama default (Stok Outlet dibuat otomatis oleh BranchService, tanpa gudang fisik; DEC-11).
             $region = $this->regionalService->create([
                 'name' => 'Main Region',
                 'code' => 'MAIN',
@@ -60,7 +70,7 @@ class SetupWizardService extends BaseService
                 'is_active' => true,
             ]);
 
-            // auto nuat branch + warehouse
+            // Buat main branch + lokasi sistem Stok Outlet bawaannya
             $branch = $this->branchService->create([
                 'name' => 'Main Branch',
                 'code' => 'MAIN',
@@ -80,6 +90,22 @@ class SetupWizardService extends BaseService
 
             $this->setupTrialSubscription($merchant, $data['industry_package_code']);
 
+            if (Schema::hasTable('taxes')) {
+                $this->taxService->seedDefaultsForMerchant($merchant->id, $data['industry_package_code'] ?? null);
+            }
+
+            if (Schema::hasTable('cash_bank_accounts') && Schema::hasTable('payment_methods')) {
+                $this->paymentMethodService->seedDefaultsForMerchant($merchant->id);
+            }
+
+            if (Schema::hasTable('reason_codes')) {
+                $this->reasonCodeService->seedDefaultsForMerchant($merchant->id);
+            }
+
+            if (Schema::hasTable('document_number_series')) {
+                $this->documentNumberSeriesService->seedDefaultsForMerchant($merchant->id);
+            }
+
             $user->merchant_id = $merchant->id;
             $user->current_active_branch = $branch->id;
             $user->save();
@@ -87,7 +113,6 @@ class SetupWizardService extends BaseService
             return $merchant->fresh();
         });
     }
-
 
     private function setupTrialSubscription(Merchant $merchant, string $industry_package_code): Subscription
     {
@@ -125,7 +150,7 @@ class SetupWizardService extends BaseService
             ->where('is_active', true)
             ->first();
 
-        if (!$package) {
+        if (! $package) {
             return; // package tidak ditemukan — merchant hanya dapat module dari plan
         }
 

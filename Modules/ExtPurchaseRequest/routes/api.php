@@ -32,10 +32,20 @@ Route::middleware([
     Route::get('/', [PurchaseRequestController::class, 'index'])
         ->middleware('role_or_permission:owner|purchase.request.view');
 
+    Route::get('/summary', [PurchaseRequestController::class, 'summary'])
+        ->middleware('role_or_permission:owner|purchase.request.view');
+
+    Route::get('/export', [PurchaseRequestController::class, 'export'])
+        ->middleware('role_or_permission:owner|purchase.request.view');
+
     Route::post('/', [PurchaseRequestController::class, 'store'])
         ->middleware('role_or_permission:owner|purchase.request.create');
 
     Route::get('/{purchaseRequest}', [PurchaseRequestController::class, 'show'])
+        ->whereNumber('purchaseRequest')
+        ->middleware('role_or_permission:owner|purchase.request.view');
+
+    Route::get('/{purchaseRequest}/pdf', [PurchaseRequestController::class, 'pdf'])
         ->whereNumber('purchaseRequest')
         ->middleware('role_or_permission:owner|purchase.request.view');
 

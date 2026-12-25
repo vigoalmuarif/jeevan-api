@@ -3,19 +3,20 @@
 namespace Modules\Purchase\Http\Controllers;
 
 use Illuminate\Http\Request;
+use Illuminate\Http\Response;
 use Illuminate\Routing\Controller;
+use Modules\Purchase\Http\Requests\InvoiceableGoodsReceiptsRequest;
 use Modules\Purchase\Http\Requests\StorePurchaseInvoiceRequest;
 use Modules\Purchase\Http\Requests\UpdatePurchaseInvoiceRequest;
 use Modules\Purchase\Http\Requests\VoidPurchaseDocumentRequest;
 use Modules\Purchase\Services\PurchaseInvoiceService;
+use Modules\Purchase\Services\PurchasePdfService;
 use Modules\Purchase\Transformers\InvoiceableGoodsReceiptResource;
 use Modules\Purchase\Transformers\PurchaseInvoiceResource;
 
 class PurchaseInvoiceController extends Controller
 {
-    public function __construct(private readonly PurchaseInvoiceService $service)
-    {
-    }
+    public function __construct(private readonly PurchaseInvoiceService $service) {}
 
     public function index(Request $request)
     {
@@ -27,12 +28,19 @@ class PurchaseInvoiceController extends Controller
         return new PurchaseInvoiceResource($this->service->findForCurrentMerchant($id));
     }
 
-    /** Penerimaan siap difakturkan untuk satu supplier (bahan pilihan pada form faktur). */
-    public function invoiceable(Request $request)
+    /** Penerimaan siap difakturkan untuk satu supplier (terpaginasi & dapat dicari untuk form faktur). */
+    public function invoiceable(InvoiceableGoodsReceiptsRequest $request)
     {
-        $supplierId = (int) $request->validate(['supplier_id' => ['required', 'integer']])['supplier_id'];
+        $validated = $request->validated();
 
-        return InvoiceableGoodsReceiptResource::collection($this->service->invoiceableReceipts($supplierId));
+        return InvoiceableGoodsReceiptResource::collection(
+            $this->service->invoiceableReceiptsPaginated(
+                supplierId: (int) $validated['supplier_id'],
+                search: $validated['search'] ?? null,
+                perPage: isset($validated['per_page']) ? (int) $validated['per_page'] : 50,
+                page: isset($validated['page']) ? (int) $validated['page'] : 1,
+            )
+        );
     }
 
     public function store(StorePurchaseInvoiceRequest $request)
@@ -75,7 +83,7 @@ class PurchaseInvoiceController extends Controller
         return new PurchaseInvoiceResource($this->service->findForCurrentMerchant($id));
     }
 
-    public function pdf(Request $request, int $id, \Modules\Purchase\Services\PurchasePdfService $pdfs): \Illuminate\Http\Response
+    public function pdf(Request $request, int $id, PurchasePdfService $pdfs): Response
     {
         [$pdf, $filename] = $pdfs->purchaseInvoice($id);
 

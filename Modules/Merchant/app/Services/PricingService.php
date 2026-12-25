@@ -13,12 +13,12 @@ class PricingService extends BaseService
     public function calculateBillingFromSnapshot(Merchant $merchant): array
     {
         $subscription = $merchant->activeSubscription;
-        $planPrice = $subscription->base_price_snapshot;
+        $planPrice = (float) ($subscription?->base_price_snapshot ?? 0);
 
         $packages = $merchant->industryPackages()
             ->wherePivot('is_active', true)
             ->get()
-            ->map(fn($pkg) => [
+            ->map(fn ($pkg) => [
                 'package_code' => $pkg->code,
                 'package_name' => $pkg->name,
                 'price' => $pkg->pivot->price_snapshot,
@@ -27,7 +27,7 @@ class PricingService extends BaseService
         $addons = $merchant->addons()
             ->where('merchant_addons.is_active', true)
             ->get()
-            ->map(fn($addon) => [
+            ->map(fn ($addon) => [
                 'addon_code' => $addon->code,
                 'addon_name' => $addon->name,
                 'quantity' => $addon->pivot->quantity,

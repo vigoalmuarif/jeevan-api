@@ -6,6 +6,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Modules\Core\Abstracts\BaseModel;
+use Modules\Core\Models\CashBankAccount;
+use Modules\Core\Models\PaymentMethod as MasterPaymentMethod;
 use Modules\Core\Traits\BelongsToMerchant;
 use Modules\Core\Traits\HasAudit;
 use Modules\Partner\Models\Supplier;
@@ -27,6 +29,7 @@ class PurchasePayment extends BaseModel
 
     protected $fillable = [
         'document_number', 'supplier_id', 'payment_date', 'payment_method',
+        'payment_method_id', 'cash_bank_account_id', 'payment_method_name',
         'amount', 'reference_number', 'notes',
     ];
 
@@ -47,6 +50,16 @@ class PurchasePayment extends BaseModel
     public function supplier(): BelongsTo
     {
         return $this->belongsTo(Supplier::class);
+    }
+
+    public function paymentMethodMaster(): BelongsTo
+    {
+        return $this->belongsTo(MasterPaymentMethod::class, 'payment_method_id');
+    }
+
+    public function cashBankAccount(): BelongsTo
+    {
+        return $this->belongsTo(CashBankAccount::class);
     }
 
     public function allocations(): HasMany

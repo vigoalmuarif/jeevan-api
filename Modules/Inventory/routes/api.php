@@ -1,10 +1,11 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
-use Modules\Inventory\Http\Controllers\InventoryController;
+use Modules\Inventory\Http\Controllers\InventorySettingsController;
 use Modules\Inventory\Http\Controllers\StockAdjustmentController;
 use Modules\Inventory\Http\Controllers\StockBatchController;
 use Modules\Inventory\Http\Controllers\StockMutationController;
+use Modules\Inventory\Http\Controllers\StockOpnameController;
 use Modules\Inventory\Http\Controllers\StockRequestController;
 use Modules\Inventory\Http\Controllers\StockTransferController;
 use Modules\Inventory\Http\Controllers\WarehouseStockController;
@@ -13,27 +14,137 @@ Route::middleware([
     'resolve.merchant',
     'merchant.active',
     'auth:merchant',
+    'module:inventory',
 ])->group(function () {
+    Route::get('inventory/settings', [InventorySettingsController::class, 'show'])
+        ->middleware('role_or_permission:owner|inventory.view|inventory.adjustment.approve|inventory.request.approve|inventory.transfer.approve');
+    Route::put('inventory/settings', [InventorySettingsController::class, 'update'])
+        ->middleware('role_or_permission:owner|core.setting.update|inventory.adjustment.approve');
+
     Route::get('warehouse-stocks', [WarehouseStockController::class, 'index'])
         ->middleware('role_or_permission:owner|inventory.view');
     Route::get('warehouse-stocks/options', [WarehouseStockController::class, 'options'])
+        ->middleware('role_or_permission:owner|inventory.view');
+    Route::get('warehouse-stocks/summary', [WarehouseStockController::class, 'summary'])
+        ->middleware('role_or_permission:owner|inventory.view');
+    Route::get('warehouse-stocks/consolidated', [WarehouseStockController::class, 'consolidated'])
+        ->middleware('role_or_permission:owner|inventory.view');
+    Route::get('warehouse-stocks/export', [WarehouseStockController::class, 'export'])
+        ->middleware('role_or_permission:owner|inventory.report|inventory.view');
+    Route::post('warehouse-stocks/quick-restock', [WarehouseStockController::class, 'quickRestock'])
+        ->middleware('role_or_permission:owner|inventory.transfer.create');
+    Route::put('warehouse-stocks/thresholds', [WarehouseStockController::class, 'upsertThreshold'])
+        ->middleware('role_or_permission:owner|inventory.threshold.update');
+    Route::delete('warehouse-stocks/thresholds/{threshold}', [WarehouseStockController::class, 'destroyThreshold'])
+        ->whereNumber('threshold')
+        ->middleware('role_or_permission:owner|inventory.threshold.update');
+    Route::get('warehouse-stocks/{warehouseStock}', [WarehouseStockController::class, 'show'])
+        ->whereNumber('warehouseStock')
         ->middleware('role_or_permission:owner|inventory.view');
 
     Route::get('stock-batches', [StockBatchController::class, 'index'])
         ->middleware('role_or_permission:owner|inventory.view');
     Route::get('stock-batches/options', [StockBatchController::class, 'options'])
         ->middleware('role_or_permission:owner|inventory.view');
-        
+    Route::get('stock-batches/export', [StockBatchController::class, 'export'])
+        ->middleware('role_or_permission:owner|inventory.report|inventory.view');
+    Route::get('stock-batches/{stockBatch}', [StockBatchController::class, 'show'])
+        ->whereNumber('stockBatch')
+        ->middleware('role_or_permission:owner|inventory.view');
+    Route::post('stock-batches/{stockBatch}/write-off', [StockBatchController::class, 'writeOff'])
+        ->whereNumber('stockBatch')
+        ->middleware('role_or_permission:owner|inventory.adjustment.approve');
+
     Route::get('stock-mutations', [StockMutationController::class, 'index'])
+        ->middleware('role_or_permission:owner|inventory.movement.view');
+    Route::get('stock-mutations/summary', [StockMutationController::class, 'summary'])
         ->middleware('role_or_permission:owner|inventory.movement.view');
     Route::get('stock-mutations/options', [StockMutationController::class, 'options'])
         ->middleware('role_or_permission:owner|inventory.movement.view');
+    Route::get('stock-mutations/variant-options', [StockMutationController::class, 'variantOptions'])
+        ->middleware('role_or_permission:owner|inventory.movement.view');
+    Route::get('stock-mutations/stock-card', [StockMutationController::class, 'stockCard'])
+        ->middleware('role_or_permission:owner|inventory.movement.view');
+    Route::get('stock-mutations/stock-card/export', [StockMutationController::class, 'exportStockCard'])
+        ->middleware('role_or_permission:owner|inventory.report|inventory.movement.view');
+    Route::get('stock-mutations/export', [StockMutationController::class, 'export'])
+        ->middleware('role_or_permission:owner|inventory.report|inventory.movement.view');
+    Route::get('stock-mutations/{stockMutation}', [StockMutationController::class, 'show'])
+        ->whereNumber('stockMutation')
+        ->middleware('role_or_permission:owner|inventory.movement.view');
+
+    Route::prefix('stock-opnames')->name('stock-opnames.')->group(function () {
+        Route::get('/options', [StockOpnameController::class, 'options'])
+            ->middleware('role_or_permission:owner|inventory.opname.view|inventory.opname.create|inventory.opname.count');
+        Route::get('/summary', [StockOpnameController::class, 'summary'])
+            ->middleware('role_or_permission:owner|inventory.opname.view');
+        Route::get('/product-options', [StockOpnameController::class, 'productOptions'])
+            ->middleware('role_or_permission:owner|inventory.opname.view|inventory.opname.create|inventory.opname.count');
+        Route::get('/', [StockOpnameController::class, 'index'])
+            ->middleware('role_or_permission:owner|inventory.opname.view');
+        Route::post('/', [StockOpnameController::class, 'store'])
+            ->middleware('role_or_permission:owner|inventory.opname.create');
+        Route::get('/{stockOpname}', [StockOpnameController::class, 'show'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.view|inventory.opname.count');
+        Route::patch('/{stockOpname}', [StockOpnameController::class, 'update'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.create');
+        Route::delete('/{stockOpname}', [StockOpnameController::class, 'destroy'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.create');
+        Route::post('/{stockOpname}/start', [StockOpnameController::class, 'start'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.create|inventory.opname.count');
+        Route::get('/{stockOpname}/items', [StockOpnameController::class, 'items'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.view|inventory.opname.count');
+        Route::get('/{stockOpname}/barcode-lookup', [StockOpnameController::class, 'barcodeLookup'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.count|inventory.opname.create');
+        Route::post('/{stockOpname}/items', [StockOpnameController::class, 'addItems'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.count|inventory.opname.create');
+        Route::post('/{stockOpname}/counts', [StockOpnameController::class, 'saveCounts'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.count|inventory.opname.create');
+        Route::post('/{stockOpname}/submit', [StockOpnameController::class, 'submit'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.count|inventory.opname.create');
+        Route::get('/{stockOpname}/variance-review', [StockOpnameController::class, 'varianceReview'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.approve');
+        Route::post('/{stockOpname}/recount', [StockOpnameController::class, 'recount'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.approve');
+        Route::post('/{stockOpname}/post', [StockOpnameController::class, 'post'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.approve');
+        Route::post('/{stockOpname}/cancel', [StockOpnameController::class, 'cancel'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.cancel|inventory.opname.approve');
+        Route::get('/{stockOpname}/export-worksheet', [StockOpnameController::class, 'exportWorksheet'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.view|inventory.opname.count');
+        Route::post('/{stockOpname}/import-csv', [StockOpnameController::class, 'importWorksheet'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.count|inventory.opname.create');
+        Route::get('/{stockOpname}/export-variance', [StockOpnameController::class, 'exportVariance'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.view|inventory.opname.approve|inventory.report');
+    });
 
     Route::prefix('stock-adjustments')->name('stock-adjustments.')->group(function () {
         Route::get('/options', [StockAdjustmentController::class, 'options'])
             ->middleware('role_or_permission:owner|inventory.adjustment.view');
-        Route::get('/product-options', [StockAdjustmentController::class, 'productOptions'])
+        Route::get('/summary', [StockAdjustmentController::class, 'summary'])
             ->middleware('role_or_permission:owner|inventory.adjustment.view');
+        Route::get('/product-options', [StockAdjustmentController::class, 'productOptions'])
+            ->middleware('role_or_permission:owner|inventory.adjustment.view|inventory.adjustment.create');
+        Route::get('/warehouse-snapshot', [StockAdjustmentController::class, 'warehouseSnapshot'])
+            ->middleware('role_or_permission:owner|inventory.adjustment.create|inventory.adjustment.view');
+        Route::get('/export', [StockAdjustmentController::class, 'export'])
+            ->middleware('role_or_permission:owner|inventory.report|inventory.adjustment.view');
         Route::get('/', [StockAdjustmentController::class, 'index'])
             ->middleware('role_or_permission:owner|inventory.adjustment.view');
         Route::get('/{stockAdjustment}', [StockAdjustmentController::class, 'show'])
@@ -57,6 +168,12 @@ Route::middleware([
 
     Route::prefix('stock-transfers')->name('stock-transfers.')->group(function () {
         Route::get('/options', [StockTransferController::class, 'options'])
+            ->middleware('role_or_permission:owner|inventory.transfer.view');
+        Route::get('/approved-requests', [StockTransferController::class, 'approvedRequests'])
+            ->middleware('role_or_permission:owner|inventory.transfer.view|inventory.transfer.create|inventory.request.view');
+        Route::get('/summary', [StockTransferController::class, 'summary'])
+            ->middleware('role_or_permission:owner|inventory.transfer.view');
+        Route::get('/export', [StockTransferController::class, 'export'])
             ->middleware('role_or_permission:owner|inventory.transfer.view');
         Route::get('/product-options', [StockTransferController::class, 'productOptions'])
             ->middleware('role_or_permission:owner|inventory.transfer.view|inventory.transfer.create');
@@ -87,6 +204,10 @@ Route::middleware([
     });
 
     Route::prefix('stock-requests')->name('stock-requests.')->group(function () {
+        Route::get('/summary', [StockRequestController::class, 'summary'])
+            ->middleware('role_or_permission:owner|inventory.request.view|inventory.transfer.view|inventory.view');
+        Route::get('/export', [StockRequestController::class, 'export'])
+            ->middleware('role_or_permission:owner|inventory.request.view|inventory.transfer.view|inventory.view');
         Route::get('/options', [StockRequestController::class, 'options'])
             ->middleware('role_or_permission:owner|inventory.request.view|inventory.transfer.view|inventory.view');
         Route::get('/product-options', [StockRequestController::class, 'productOptions'])
@@ -121,9 +242,8 @@ Route::middleware([
         Route::post('/{stockRequest}/convert-to-transfer', [StockRequestController::class, 'convertToTransfer'])
             ->whereNumber('stockRequest')
             ->middleware('role_or_permission:owner|inventory.request.approve|inventory.transfer.create|inventory.transfer.ship');
+        Route::post('/{stockRequest}/convert-to-purchase-request', [StockRequestController::class, 'convertToPurchaseRequest'])
+            ->whereNumber('stockRequest')
+            ->middleware('role_or_permission:owner|inventory.request.approve|purchase.request.create');
     });
-});
-
-Route::middleware(['auth:sanctum'])->prefix('v1')->group(function () {
-    Route::apiResource('inventories', InventoryController::class)->names('inventory');
 });

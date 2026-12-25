@@ -2,18 +2,25 @@
 
 namespace Modules\Operational\Models;
 
-use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Facades\Schema;
 use Modules\Core\Abstracts\BaseModel;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Core\Traits\BelongsToMerchant;
+use Modules\Merchant\Models\Merchant;
 
 class Warehouse extends BaseModel
 {
-    use SoftDeletes, BelongsToMerchant;
+    use BelongsToMerchant, SoftDeletes;
 
-    protected $casts = ['metadata' => 'array'];
+    protected $casts = [
+        'metadata' => 'array',
+        'is_active' => 'boolean',
+        'is_system_outlet' => 'boolean',
+    ];
 
     public function branches(): BelongsToMany
     {
@@ -33,12 +40,35 @@ class Warehouse extends BaseModel
     public function merchant(): BelongsTo
     {
         return $this->belongsTo(
-            \Modules\Merchant\Models\Merchant::class
+            Merchant::class
         );
     }
 
     public function isActive(): bool
     {
         return $this->is_active === true;
+    }
+
+    public function isSystemOutlet(): bool
+    {
+        return (bool) ($this->is_system_outlet ?? false);
+    }
+
+    public function scopePhysical(Builder $query): Builder
+    {
+        if (Schema::hasColumn($this->getTable(), 'is_system_outlet')) {
+            $query->where($this->getTable().'.is_system_outlet', false);
+        }
+
+        return $query;
+    }
+
+    public function scopeSystemOutlets(Builder $query): Builder
+    {
+        if (Schema::hasColumn($this->getTable(), 'is_system_outlet')) {
+            $query->where($this->getTable().'.is_system_outlet', true);
+        }
+
+        return $query;
     }
 }

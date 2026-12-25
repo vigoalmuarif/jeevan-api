@@ -9,9 +9,14 @@ use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\ExtPurchaseRequest\Enums\PurchaseRequestStatus;
 use Modules\ExtPurchaseRequest\Services\PurchaseRequestService;
+use Modules\Inventory\Models\StockBatch;
+use Modules\Inventory\Services\StockBatchService;
+use Modules\Inventory\Services\StockService;
 use Modules\Merchant\Http\Middleware\CheckModuleAccess;
 use Modules\Merchant\Models\Merchant;
 use Modules\Merchant\Services\ModuleEntitlementService;
@@ -22,9 +27,17 @@ use Modules\Purchase\Enums\PaymentStatus;
 use Modules\Purchase\Enums\PurchaseOrderStatus;
 use Modules\Purchase\Enums\ReturnReason;
 use Modules\Purchase\Enums\SettlementMethod;
+use Modules\Purchase\Exceptions\PurchaseCalculationException;
 use Modules\Purchase\Exceptions\PurchaseRuleException;
+use Modules\Purchase\Http\Controllers\PurchaseSettingsController;
+use Modules\Purchase\Http\Requests\PurchasePaymentIndexRequest;
+use Modules\Purchase\Http\Requests\StorePurchasePaymentRequest;
+use Modules\Purchase\Http\Requests\UpdatePurchaseSettingsRequest;
+use Modules\Purchase\Models\PurchaseApprovalRule;
 use Modules\Purchase\Services\GoodsReceiptService;
+use Modules\Purchase\Services\PurchaseAnalyticsService;
 use Modules\Purchase\Services\PurchaseApAgingService;
+use Modules\Purchase\Services\PurchaseApprovalService;
 use Modules\Purchase\Services\PurchaseAttachmentService;
 use Modules\Purchase\Services\PurchaseInvoiceService;
 use Modules\Purchase\Services\PurchaseOrderService;
@@ -33,14 +46,20 @@ use Modules\Purchase\Services\PurchasePdfService;
 use Modules\Purchase\Services\PurchaseReturnService;
 use Modules\Purchase\Services\SupplierCatalogService;
 use Modules\Purchase\Services\SupplierCreditService;
+use Modules\Purchase\Transformers\GoodsReceiptResource;
 use Modules\User\Models\User;
+use Symfony\Component\HttpKernel\Exception\HttpException;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
 use Tests\TestCase;
 
 class PurchaseHardeningTest extends TestCase
 {
     private Merchant $merchantA;
+
     private Merchant $merchantB;
+
     private User $userA1;
+
     private User $userA2;
 
     protected function setUp(): void
@@ -488,7 +507,7 @@ class PurchaseHardeningTest extends TestCase
         );
         $this->app->instance(ModuleEntitlementService::class, $mockEntitlement);
 
-        $middleware = new CheckModuleAccess();
+        $middleware = new CheckModuleAccess;
 
         // Merchant A (entitled) -> passes with 200
         MerchantContext::set($this->merchantA);
@@ -831,9 +850,9 @@ class PurchaseHardeningTest extends TestCase
 
         // Merchant B CANNOT list, download, or delete Merchant A's attachment
         MerchantContext::set($this->merchantB);
-        $this->assertThrows(fn () => $attachService->list('goods_receipt', $gr->id), \Symfony\Component\HttpKernel\Exception\NotFoundHttpException::class);
-        $this->assertThrows(fn () => $attachService->download((int) $uploaded->id), \Symfony\Component\HttpKernel\Exception\NotFoundHttpException::class);
-        $this->assertThrows(fn () => $attachService->delete((int) $uploaded->id), \Symfony\Component\HttpKernel\Exception\NotFoundHttpException::class);
+        $this->assertThrows(fn () => $attachService->list('goods_receipt', $gr->id), NotFoundHttpException::class);
+        $this->assertThrows(fn () => $attachService->download((int) $uploaded->id), NotFoundHttpException::class);
+        $this->assertThrows(fn () => $attachService->delete((int) $uploaded->id), NotFoundHttpException::class);
 
         // Switch back to Merchant A and delete -> removes both DB row & file
         MerchantContext::set($this->merchantA);
@@ -988,13 +1007,13 @@ class PurchaseHardeningTest extends TestCase
     public function test_purchase_settings_resolver_and_update_persists_to_merchant_metadata(): void
     {
         $this->actingAs($this->userA1, 'merchant');
-        $controller = app(\Modules\Purchase\Http\Controllers\PurchaseSettingsController::class);
+        $controller = app(PurchaseSettingsController::class);
 
         $before = $controller->show()->getData(true);
         $this->assertFalse($before['data']['separate_approver']);
         $this->assertSame(5, (int) $before['data']['price_variance_tolerance_percent']);
 
-        $request = \Modules\Purchase\Http\Requests\UpdatePurchaseSettingsRequest::create('/api/purchase/settings', 'PUT', [
+        $request = UpdatePurchaseSettingsRequest::create('/api/purchase/settings', 'PUT', [
             'default_tax_rate' => 12,
             'tax_in_cost' => true,
             'prices_include_tax' => true,
@@ -1027,7 +1046,7 @@ class PurchaseHardeningTest extends TestCase
         $grService = app(GoodsReceiptService::class);
         $invService = app(PurchaseInvoiceService::class);
         $retService = app(PurchaseReturnService::class);
-        $analytics = app(\Modules\Purchase\Services\PurchaseAnalyticsService::class);
+        $analytics = app(PurchaseAnalyticsService::class);
 
         // PO ordered 2026-11-01, expected 2026-11-05
         $po = $poService->approve($poService->create(
@@ -1089,7 +1108,7 @@ class PurchaseHardeningTest extends TestCase
     public function test_multi_level_approval_matrix_for_po_and_pr_with_revision_and_rejection(): void
     {
         $this->actingAs($this->userA1, 'merchant');
-        $approvals = app(\Modules\Purchase\Services\PurchaseApprovalService::class);
+        $approvals = app(PurchaseApprovalService::class);
         $poService = app(PurchaseOrderService::class);
         $prService = app(PurchaseRequestService::class);
 
@@ -1106,7 +1125,7 @@ class PurchaseHardeningTest extends TestCase
         // Level 1: semua nominal (min/max opsional = null) -> userA1
         // Level 2: nominal >= 5.000.000 (max = null) -> userA2
         $approvals->createRule([
-            'document_type' => \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_ORDER,
+            'document_type' => PurchaseApprovalRule::DOC_PURCHASE_ORDER,
             'level' => 1,
             'name' => 'Approval Supervisor',
             'min_amount' => null,
@@ -1115,7 +1134,7 @@ class PurchaseHardeningTest extends TestCase
             'is_active' => true,
         ]);
         $approvals->createRule([
-            'document_type' => \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_ORDER,
+            'document_type' => PurchaseApprovalRule::DOC_PURCHASE_ORDER,
             'level' => 2,
             'name' => 'Approval Manager',
             'min_amount' => 5000000,
@@ -1130,11 +1149,11 @@ class PurchaseHardeningTest extends TestCase
             [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '6000', 'unit_price' => '1000', 'tax_rate' => '0']]
         );
         $po = $poService->submit($po);
-        $this->assertSame(\Modules\Purchase\Enums\PurchaseOrderStatus::PendingApproval, $po->status);
+        $this->assertSame(PurchaseOrderStatus::PendingApproval, $po->status);
 
         // Lv.1 disetujui oleh userA1 -> tetap PendingApproval (menunggu Lv.2)
         $po = $poService->approve($po, 'OK dari supervisor');
-        $this->assertSame(\Modules\Purchase\Enums\PurchaseOrderStatus::PendingApproval, $po->status);
+        $this->assertSame(PurchaseOrderStatus::PendingApproval, $po->status);
 
         // userA1 mencoba approve Lv.2 (padahal Lv.2 milik userA2) -> DITOLAK
         try {
@@ -1147,7 +1166,7 @@ class PurchaseHardeningTest extends TestCase
         // userA2 meminta revisi -> status menjadi RevisionRequested & dapat diedit
         $this->actingAs($this->userA2, 'merchant');
         $po = $poService->requestRevision($po, 'Kurangi qty jadi 4000 agar di bawah 5 juta');
-        $this->assertSame(\Modules\Purchase\Enums\PurchaseOrderStatus::RevisionRequested, $po->status);
+        $this->assertSame(PurchaseOrderStatus::RevisionRequested, $po->status);
         $this->assertSame('Kurangi qty jadi 4000 agar di bawah 5 juta', $po->revision_notes);
 
         // userA1 merevisi PO menjadi 4.000.000 (sekarang hanya kena Lv.1!) lalu ajukan ulang
@@ -1158,9 +1177,9 @@ class PurchaseHardeningTest extends TestCase
             [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '4000', 'unit_price' => '1000', 'tax_rate' => '0']]
         );
         $po = $poService->submit($po);
-        $this->assertSame(\Modules\Purchase\Enums\PurchaseOrderStatus::PendingApproval, $po->status);
+        $this->assertSame(PurchaseOrderStatus::PendingApproval, $po->status);
         $po = $poService->approve($po, 'Revisi sudah sesuai');
-        $this->assertSame(\Modules\Purchase\Enums\PurchaseOrderStatus::Approved, $po->status);
+        $this->assertSame(PurchaseOrderStatus::Approved, $po->status);
 
         // Cek riwayat cycle 1 & cycle 2 tersimpan
         $summary = $approvals->getDocumentApprovalSummary('purchase_order', $po->id);
@@ -1172,12 +1191,12 @@ class PurchaseHardeningTest extends TestCase
             [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '100', 'unit_price' => '1000', 'tax_rate' => '0']]
         ));
         $po2 = $poService->reject($po2, 'Budget ditangguhkan');
-        $this->assertSame(\Modules\Purchase\Enums\PurchaseOrderStatus::Rejected, $po2->status);
+        $this->assertSame(PurchaseOrderStatus::Rejected, $po2->status);
         $this->assertSame('Budget ditangguhkan', $po2->reject_reason);
 
         // Uji PR dengan 1 rule + Request Revision -> edit -> submit ulang -> approve
         $approvals->createRule([
-            'document_type' => \Modules\Purchase\Models\PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
+            'document_type' => PurchaseApprovalRule::DOC_PURCHASE_REQUEST,
             'level' => 1,
             'name' => 'Approval PR Manager',
             'min_amount' => null,
@@ -1191,11 +1210,11 @@ class PurchaseHardeningTest extends TestCase
             [['product_variant_id' => 1, 'unit_id' => 1, 'unit_quantity' => '5', 'estimated_unit_price' => '1000']]
         );
         $pr = $prService->submit($pr);
-        $this->assertSame(\Modules\ExtPurchaseRequest\Enums\PurchaseRequestStatus::Submitted, $pr->status);
+        $this->assertSame(PurchaseRequestStatus::Submitted, $pr->status);
 
         $this->actingAs($this->userA2, 'merchant');
         $pr = $prService->requestRevision($pr, 'Lengkapi estimasi kebutuhan');
-        $this->assertSame(\Modules\ExtPurchaseRequest\Enums\PurchaseRequestStatus::RevisionRequested, $pr->status);
+        $this->assertSame(PurchaseRequestStatus::RevisionRequested, $pr->status);
 
         $this->actingAs($this->userA1, 'merchant');
         $pr = $prService->update(
@@ -1207,15 +1226,15 @@ class PurchaseHardeningTest extends TestCase
 
         $this->actingAs($this->userA2, 'merchant');
         $pr = $prService->approve($pr, 'Disetujui');
-        $this->assertSame(\Modules\ExtPurchaseRequest\Enums\PurchaseRequestStatus::Approved, $pr->status);
+        $this->assertSame(PurchaseRequestStatus::Approved, $pr->status);
     }
 
     public function test_goods_receipt_multi_expiry_split_batch_fefo_deduction_and_monitoring(): void
     {
         $this->actingAs($this->userA1, 'merchant');
         $grService = app(GoodsReceiptService::class);
-        $stockService = app(\Modules\Inventory\Services\StockService::class);
-        $batchService = app(\Modules\Inventory\Services\StockBatchService::class);
+        $stockService = app(StockService::class);
+        $batchService = app(StockBatchService::class);
 
         // Aktifkan track_expiry pada Produk 1 -> GR tanpa expiry harus ditolak saat Post
         DB::table('products')->where('id', 1)->update(['track_expiry' => true]);
@@ -1292,8 +1311,8 @@ class PurchaseHardeningTest extends TestCase
             );
         });
 
-        $nearBatch = \Modules\Inventory\Models\StockBatch::query()->whereDate('expiry_date', $expNear)->firstOrFail();
-        $farBatch = \Modules\Inventory\Models\StockBatch::query()->whereDate('expiry_date', $expFar)->firstOrFail();
+        $nearBatch = StockBatch::query()->whereDate('expiry_date', $expNear)->firstOrFail();
+        $farBatch = StockBatch::query()->whereDate('expiry_date', $expFar)->firstOrFail();
         $this->assertSame('0.0000', (string) $nearBatch->qty_remaining);
         $this->assertSame('2.0000', (string) $farBatch->qty_remaining);
 
@@ -1301,7 +1320,7 @@ class PurchaseHardeningTest extends TestCase
         try {
             $grService->void($gr, 'Coba void setelah terjual');
             $this->fail('Void GR wajib diblokir saat batch sudah terpakai.');
-        } catch (\Illuminate\Validation\ValidationException $e) {
+        } catch (ValidationException $e) {
             $this->assertStringContainsString('tidak mencukupi', $e->getMessage());
         }
     }
@@ -1384,7 +1403,7 @@ class PurchaseHardeningTest extends TestCase
             ],
             [['purchase_invoice_id' => $expenseInv->id, 'amount' => '545000']]
         );
-        $this->assertSame(\Modules\Purchase\Enums\PaymentStatus::Paid, $expenseInv->fresh()->payment_status);
+        $this->assertSame(PaymentStatus::Paid, $expenseInv->fresh()->payment_status);
     }
 
     public function test_non_po_goods_receipt_strips_foreign_purchase_order_item_id(): void
@@ -1451,7 +1470,7 @@ class PurchaseHardeningTest extends TestCase
         $grService->post($gr);
 
         $loaded = $grService->find($gr->id);
-        $payload = (new \Modules\Purchase\Transformers\GoodsReceiptResource($loaded))->toArray(\Illuminate\Http\Request::create('/'));
+        $payload = (new GoodsReceiptResource($loaded))->toArray(Request::create('/'));
 
         $this->assertSame($poItemId, $payload['items'][0]['purchase_order_item_id']);
         $this->assertNotEmpty($payload['items'][0]['available_units']);
@@ -1481,7 +1500,7 @@ class PurchaseHardeningTest extends TestCase
                 ]]
             );
             $this->fail('Expected PurchaseCalculationException when landed_cost > 0 with method=value and subtotal=0.');
-        } catch (\Modules\Purchase\Exceptions\PurchaseCalculationException $e) {
+        } catch (PurchaseCalculationException $e) {
             $this->assertStringContainsString('metode quantity atau equal', $e->getMessage());
         }
 
@@ -1665,8 +1684,8 @@ class PurchaseHardeningTest extends TestCase
         $invService->post($invoice->id);
 
         // 1. StorePurchasePaymentRequest menolak payment_method = debit_note
-        $request = new \Modules\Purchase\Http\Requests\StorePurchasePaymentRequest();
-        $validator = \Illuminate\Support\Facades\Validator::make([
+        $request = new StorePurchasePaymentRequest;
+        $validator = Validator::make([
             'supplier_id' => 1,
             'payment_date' => '2026-12-02',
             'payment_method' => PaymentMethod::DebitNote->value,
@@ -1769,7 +1788,7 @@ class PurchaseHardeningTest extends TestCase
             try {
                 $payService->void($payment->id, 'Unauthorized call');
                 $this->fail('void() without MerchantContext must abort 403.');
-            } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            } catch (HttpException $e) {
                 $this->assertSame(403, $e->getStatusCode());
             }
             MerchantContext::set($this->merchantA);
@@ -1852,8 +1871,8 @@ class PurchaseHardeningTest extends TestCase
         $this->assertNotNull($detail['voided_at']);
 
         // PurchasePaymentIndexRequest menolak filter invalid
-        $indexRequest = new \Modules\Purchase\Http\Requests\PurchasePaymentIndexRequest();
-        $badValidator = \Illuminate\Support\Facades\Validator::make([
+        $indexRequest = new PurchasePaymentIndexRequest;
+        $badValidator = Validator::make([
             'filter' => [
                 'supplier_id' => 'bukan-angka',
                 'status' => 'draft',
@@ -1864,6 +1883,208 @@ class PurchaseHardeningTest extends TestCase
         $this->assertArrayHasKey('filter.supplier_id', $badValidator->errors()->toArray());
         $this->assertArrayHasKey('filter.status', $badValidator->errors()->toArray());
         $this->assertArrayHasKey('filter.payment_date_from', $badValidator->errors()->toArray());
+    }
+
+    public function test_purchase_invoice_audit_guards_wht_null_type_overrides_due_date_expense_supplier_and_invoiceable_items(): void
+    {
+        $this->actingAs($this->userA1, 'merchant');
+        $grService = app(GoodsReceiptService::class);
+        $invService = app(PurchaseInvoiceService::class);
+
+        // 1. Seed posted GR untuk supplier 1 (payment_term_days = 14)
+        DB::table('suppliers')->where('id', 1)->update(['payment_term_days' => 14]);
+        $gr = $grService->create(
+            [
+                'supplier_id' => 1,
+                'warehouse_id' => 1,
+                'receipt_date' => '2026-12-01',
+                'is_tax_inclusive' => false,
+            ],
+            [[
+                'product_variant_id' => 1,
+                'unit_id' => 1,
+                'unit_quantity' => 5,
+                'unit_price' => 100000,
+                'tax_rate' => 0,
+            ]]
+        );
+        $grService->post($gr);
+
+        // 2. invoiceableReceipts() menyertakan items ringan & is_tax_inclusive tanpa N+1
+        $invoiceable = $invService->invoiceableReceipts(1);
+        $grOption = $invoiceable->firstWhere('id', $gr->id);
+        $this->assertNotNull($grOption);
+        $this->assertArrayHasKey('is_tax_inclusive', $grOption);
+        $this->assertCount(1, $grOption['items']);
+        $this->assertSame(100000.0, (float) $grOption['items'][0]['unit_price']);
+
+        // 3. item_price_overrides dengan goods_receipt_item_id asing wajib ditolak
+        try {
+            $invService->create([
+                'supplier_id' => 1,
+                'supplier_invoice_number' => 'INV-FOREIGN-OVR-1',
+                'invoice_date' => '2026-12-02',
+                'item_price_overrides' => [
+                    ['goods_receipt_item_id' => 999999, 'unit_price' => 50000],
+                ],
+            ], [$gr->id]);
+            $this->fail('Foreign goods_receipt_item_id in item_price_overrides must be rejected.');
+        } catch (PurchaseRuleException $e) {
+            $this->assertStringContainsString('tidak termasuk dalam penerimaan barang', $e->getMessage());
+        }
+
+        // 4. withholding_tax_type = null dengan rate > 0 TIDAK boleh memotong grand_total
+        $draft = $invService->create([
+            'supplier_id' => 1,
+            'supplier_invoice_number' => 'INV-WHT-NULL-1',
+            'invoice_date' => '2026-12-02',
+            'withholding_tax_type' => null,
+            'withholding_tax_rate' => 2,
+            'withholding_tax_amount' => 10000,
+        ], [$gr->id]);
+        $this->assertSame('0.0000', (string) $draft->withholding_tax_amount);
+        $this->assertSame('500000.0000', (string) $draft->grand_total);
+        $this->assertSame('2026-12-16', $draft->due_date?->toDateString());
+
+        // 5. update() dengan due_date = null menghitung ulang jatuh tempo dari invoice_date baru + payment_term_days
+        $updated = $invService->update($draft->id, [
+            'supplier_invoice_number' => 'INV-WHT-NULL-1',
+            'invoice_date' => '2026-12-05',
+            'due_date' => null,
+        ]);
+        $this->assertSame('2026-12-19', $updated->due_date?->toDateString());
+
+        // 6. createExpenseInvoice() menolak supplier non-aktif / milik merchant lain
+        try {
+            $invService->create([
+                'invoice_type' => 'expense',
+                'supplier_id' => 99999,
+                'supplier_invoice_number' => 'INV-EXP-BAD-SUP',
+                'invoice_date' => '2026-12-05',
+                'expense_items' => [[
+                    'description' => 'Sewa Gudang',
+                    'expense_category' => 'rent',
+                    'unit_quantity' => 1,
+                    'unit_price' => 1000000,
+                    'tax_rate' => 0,
+                ]],
+            ]);
+            $this->fail('Expense invoice with non-existent/inactive supplier must be rejected.');
+        } catch (PurchaseRuleException $e) {
+            $this->assertStringContainsString('Supplier tidak ditemukan', $e->getMessage());
+        }
+    }
+
+    public function test_goods_receipt_erp_guards_order_date_expired_batch_warehouse_and_invoiced_filter(): void
+    {
+        $this->actingAs($this->userA1, 'merchant');
+        $poService = app(PurchaseOrderService::class);
+        $grService = app(GoodsReceiptService::class);
+        $invService = app(PurchaseInvoiceService::class);
+
+        // 1. Buat & approve PO bertanggal 2026-12-10
+        $po = $poService->create([
+            'supplier_id' => 1,
+            'warehouse_id' => 1,
+            'order_date' => '2026-12-10',
+            'is_tax_inclusive' => false,
+        ], [[
+            'product_variant_id' => 1,
+            'unit_id' => 1,
+            'unit_quantity' => 5,
+            'unit_price' => 100000,
+            'tax_rate' => 0,
+        ]]);
+        $po = $poService->approve($po);
+        $poItemId = (int) $po->items()->first()->id;
+
+        // 2. GR dengan receipt_date < PO.order_date wajib ditolak
+        try {
+            $grService->create([
+                'purchase_order_id' => $po->id,
+                'supplier_id' => 1,
+                'warehouse_id' => 1,
+                'receipt_date' => '2026-12-09',
+            ], [[
+                'purchase_order_item_id' => $poItemId,
+                'product_variant_id' => 1,
+                'unit_id' => 1,
+                'unit_quantity' => 2,
+                'unit_price' => 100000,
+            ]]);
+            $this->fail('GR receipt_date before PO order_date must be rejected.');
+        } catch (PurchaseRuleException $e) {
+            $this->assertStringContainsString('tidak boleh sebelum tanggal Purchase Order', $e->getMessage());
+        }
+
+        // 3. GR dengan batch expiry_date < receipt_date wajib ditolak
+        try {
+            $grService->create([
+                'supplier_id' => 1,
+                'warehouse_id' => 1,
+                'receipt_date' => '2026-12-10',
+            ], [[
+                'product_variant_id' => 1,
+                'unit_id' => 1,
+                'unit_quantity' => 2,
+                'unit_price' => 100000,
+                'batches' => [[
+                    'batch_number' => 'EXP-OLD-1',
+                    'expiry_date' => '2026-12-01',
+                    'unit_quantity' => 2,
+                ]],
+            ]]);
+            $this->fail('Expired batch (expiry_date < receipt_date) must be rejected.');
+        } catch (PurchaseRuleException $e) {
+            $this->assertStringContainsString('sudah melewati tanggal penerimaan', $e->getMessage());
+        }
+
+        // 4. GR dengan warehouse_id asing/non-aktif wajib ditolak di level service
+        try {
+            $grService->create([
+                'supplier_id' => 1,
+                'warehouse_id' => 99999,
+                'receipt_date' => '2026-12-10',
+            ], [[
+                'product_variant_id' => 1,
+                'unit_id' => 1,
+                'unit_quantity' => 1,
+                'unit_price' => 100000,
+            ]]);
+            $this->fail('Invalid/foreign warehouse_id must be rejected.');
+        } catch (PurchaseRuleException $e) {
+            $this->assertStringContainsString('Gudang tidak ditemukan', $e->getMessage());
+        }
+
+        // 5. Filter invoiced=false (Unbilled GRN) & invoiced=true bekerja akurat
+        $gr = $grService->create([
+            'purchase_order_id' => $po->id,
+            'supplier_id' => 1,
+            'warehouse_id' => 1,
+            'receipt_date' => '2026-12-10',
+        ], [[
+            'purchase_order_item_id' => $poItemId,
+            'product_variant_id' => 1,
+            'unit_id' => 1,
+            'unit_quantity' => 2,
+            'unit_price' => 100000,
+        ]]);
+        $grService->post($gr->id);
+
+        $unbilledReq = Request::create('/api/goods-receipts', 'GET', ['filter' => ['invoiced' => '0']]);
+        $unbilledIds = collect($grService->getPaginated($unbilledReq)->items())->pluck('id');
+        $this->assertTrue($unbilledIds->contains($gr->id));
+
+        $inv = $invService->create([
+            'supplier_id' => 1,
+            'supplier_invoice_number' => 'INV-GR-FLT-1',
+            'invoice_date' => '2026-12-10',
+        ], [$gr->id]);
+        $invService->post($inv->id);
+
+        $billedReq = Request::create('/api/goods-receipts', 'GET', ['filter' => ['invoiced' => '1']]);
+        $billedIds = collect($grService->getPaginated($billedReq)->items())->pluck('id');
+        $this->assertTrue($billedIds->contains($gr->id));
     }
 
     private function seedFixtures(): void
@@ -1939,6 +2160,7 @@ class PurchaseHardeningTest extends TestCase
             $table->string('name');
             $table->string('email');
             $table->string('password');
+            $table->boolean('is_all_branches')->default(true);
             $table->timestamps();
             $table->softDeletes();
         });
@@ -2105,6 +2327,7 @@ class PurchaseHardeningTest extends TestCase
             $table->unsignedBigInteger('merchant_id');
             $table->unsignedBigInteger('product_variant_id');
             $table->unsignedBigInteger('unit_id');
+            $table->boolean('is_base')->default(true);
             $table->decimal('cost', 15, 2)->default(0);
             $table->boolean('is_active')->default(true);
             $table->timestamps();

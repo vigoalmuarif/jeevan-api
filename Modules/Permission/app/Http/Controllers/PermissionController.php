@@ -3,33 +3,57 @@
 namespace Modules\Permission\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
 use Modules\Core\Abstracts\BaseController;
-use Modules\Core\Helpers\MerchantContext;
-use Modules\Permission\Http\Requests\StorePermissionRequest;
-use Modules\Permission\Transformers\PermissionResource;
 use Modules\Permission\Database\Seeders\PermissionSeeder;
 use Modules\Permission\Models\Permission;
-use Modules\Permission\Services\RoleService;
+use Modules\Permission\Transformers\PermissionResource;
 
 class PermissionController extends BaseController
 {
-    public function __construct(
-        private readonly RoleService $roleService
-    ) {}
+    private const GROUP_LABELS = [
+        'dashboard' => 'Dashboard',
+        'user' => 'Manajemen Staf',
+        'role' => 'Role & Hak Akses',
+        'regional' => 'Regional',
+        'branch' => 'Cabang / Outlet',
+        'warehouse' => 'Gudang',
+        'setting' => 'Pengaturan Toko',
+        'product' => 'Produk & Katalog',
+        'category' => 'Kategori Produk',
+        'brand' => 'Merek',
+        'unit' => 'Satuan',
+        'modifier' => 'Modifier & Topping',
+        'price_list' => 'Daftar Harga / Channel',
+        'recipe' => 'Resep / BOM',
+        'customer' => 'Pelanggan',
+        'supplier' => 'Supplier',
+        'sales' => 'Penjualan & Kasir POS',
+        'purchase' => 'Pembelian & Pengadaan',
+        'inventory' => 'Inventori & Stok',
+        'report' => 'Laporan',
+    ];
 
-    public function index(): JsonResponse
+    public function index(Request $request): JsonResponse
     {
-        // Ambil system permission + custom permission merchant
-        $permissions = Permission::where(function ($q) {
-            $q->whereNull('merchant_id')
-              ->orWhere('merchant_id', MerchantContext::id());
-        })->where('guard_name', 'merchant')
-          ->orderBy('group')
-          ->orderBy('name')
-          ->get()
-          ->groupBy('group');
+        $permissions = Permission::query()
+            ->where('guard_name', 'merchant')
+            ->orderBy('group')
+            ->orderBy('name')
+            ->get();
 
-        return $this->success($permissions);
+        $grouped = $permissions
+            ->groupBy(fn (Permission $p) => $p->group ?: 'other')
+            ->map(function ($items, string $groupKey) use ($request) {
+                return [
+                    'group' => $groupKey,
+                    'label' => self::GROUP_LABELS[$groupKey] ?? ucfirst(str_replace('_', ' ', $groupKey)),
+                    'permissions' => PermissionResource::collection($items)->resolve($request),
+                ];
+            })
+            ->values();
+
+        return $this->success($grouped);
     }
 
     public function sync(): JsonResponse
@@ -41,5 +65,4 @@ class PermissionController extends BaseController
             'Katalog permission berhasil disinkronkan.'
         );
     }
-
 }

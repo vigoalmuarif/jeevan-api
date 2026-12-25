@@ -5,11 +5,15 @@ declare(strict_types=1);
 namespace Modules\ExtPurchaseRequest\Http\Controllers;
 
 use App\Http\Controllers\Controller;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Http\Response;
+use Modules\ExtPurchaseRequest\Http\Requests\ApprovePurchaseRequestRequest;
 use Modules\ExtPurchaseRequest\Http\Requests\CancelPurchaseRequestRequest;
 use Modules\ExtPurchaseRequest\Http\Requests\ConvertPurchaseRequestToOrdersRequest;
+use Modules\ExtPurchaseRequest\Http\Requests\LowStockSuggestionsRequest;
 use Modules\ExtPurchaseRequest\Http\Requests\PurchaseRequestProductOptionsRequest;
 use Modules\ExtPurchaseRequest\Http\Requests\RejectPurchaseRequestRequest;
 use Modules\ExtPurchaseRequest\Http\Requests\RequestRevisionPurchaseRequestRequest;
@@ -17,7 +21,11 @@ use Modules\ExtPurchaseRequest\Http\Requests\StorePurchaseRequestRequest;
 use Modules\ExtPurchaseRequest\Services\PurchaseRequestService;
 use Modules\ExtPurchaseRequest\Transformers\PurchaseRequestListResource;
 use Modules\ExtPurchaseRequest\Transformers\PurchaseRequestResource;
+use Modules\Purchase\Models\PurchaseApprovalRule;
+use Modules\Purchase\Services\PurchaseApprovalService;
+use Modules\Purchase\Services\PurchasePdfService;
 use Modules\Purchase\Transformers\PurchaseOrderListResource;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class PurchaseRequestController extends Controller
 {
@@ -28,6 +36,39 @@ class PurchaseRequestController extends Controller
     public function index(Request $request): AnonymousResourceCollection
     {
         $perPage = min(max((int) $request->query('per_page', 15), 1), 100);
+
+        return PurchaseRequestListResource::collection(
+            $this->service->getPaginated($this->extractListFilters($request), $perPage)
+        );
+    }
+
+    public function summary(Request $request): JsonResponse
+    {
+        return response()->json([
+            'data' => $this->service->getSummary($this->extractListFilters($request)),
+        ]);
+    }
+
+    public function export(Request $request): StreamedResponse
+    {
+        return $this->service->streamExportCsv($this->extractListFilters($request));
+    }
+
+    public function pdf(
+        Request $request,
+        int $id,
+        PurchasePdfService $pdfs,
+        PurchaseApprovalService $approvals,
+    ): Response {
+        $pr = $this->service->find($id);
+        $approvalSummary = $approvals->getDocumentApprovalSummary(PurchaseApprovalRule::DOC_PURCHASE_REQUEST, (int) $pr->id);
+        [$pdf, $filename] = $pdfs->purchaseRequest($pr, $approvalSummary['approval_steps'] ?? []);
+
+        return $pdfs->toResponse($pdf, $filename, $request->boolean('download'));
+    }
+
+    private function extractListFilters(Request $request): array
+    {
         $filterBag = $request->query('filter');
         $filterArray = is_array($filterBag) ? $filterBag : [];
 
@@ -55,17 +96,18 @@ class PurchaseRequestController extends Controller
             }
         }
 
-        $filters = [
+        return [
             'status' => $pick('status'),
             'warehouse_id' => $pickInt($pick('warehouse_id')),
             'branch_id' => $pickInt($pick('branch_id')),
             'source' => $pick('source'),
             'search' => $pick('search'),
+            'date_from' => $pick('date_from'),
+            'date_to' => $pick('date_to'),
+            'pending_my_approval' => filter_var($pick('pending_my_approval'), FILTER_VALIDATE_BOOLEAN),
             'sort_by' => $sortBy,
             'sort_dir' => $sortDir,
         ];
-
-        return PurchaseRequestListResource::collection($this->service->getPaginated($filters, $perPage));
     }
 
     public function options(): JsonResponse
@@ -80,10 +122,11 @@ class PurchaseRequestController extends Controller
         ]);
     }
 
-    public function lowStockSuggestions(Request $request): JsonResponse
+    public function lowStockSuggestions(LowStockSuggestionsRequest $request): JsonResponse
     {
-        $warehouseId = (int) $request->query('warehouse_id', 0);
-        $branchId = $request->query('branch_id') ? (int) $request->query('branch_id') : null;
+        $validated = $request->validated();
+        $warehouseId = (int) ($validated['warehouse_id'] ?? 0);
+        $branchId = isset($validated['branch_id']) ? (int) $validated['branch_id'] : null;
 
         return response()->json([
             'data' => $this->service->getLowStockSuggestions($warehouseId, $branchId),
@@ -101,44 +144,58 @@ class PurchaseRequestController extends Controller
             return $int > 0 ? $int : null;
         };
 
-        $items = $this->service->getApprovedItems([
+        $limit = 200;
+        $rows = $this->service->getApprovedItems([
             'purchase_request_id' => $pickInt($request->query('purchase_request_id')),
             'warehouse_id' => $pickInt($request->query('warehouse_id')),
             'branch_id' => $pickInt($request->query('branch_id')),
             'product_variant_id' => $pickInt($request->query('product_variant_id')),
-        ]);
+        ], $limit + 1);
+
+        $hasMore = $rows->count() > $limit;
+        $items = $rows->take($limit);
 
         return response()->json([
-            'data' => $items->map(fn ($item) => [
-                'purchase_request_item_id' => $item->id,
-                'purchase_request_id' => $item->purchase_request_id,
-                'document_number' => $item->purchaseRequest?->document_number,
-                'request_date' => $item->purchaseRequest?->request_date?->format('Y-m-d'),
-                'required_date' => $item->purchaseRequest?->required_date?->format('Y-m-d'),
-                'warehouse_id' => $item->purchaseRequest?->warehouse_id,
-                'warehouse_name' => $item->purchaseRequest?->warehouse?->name,
-                'branch_id' => $item->purchaseRequest?->branch_id,
-                'branch_name' => $item->purchaseRequest?->branch?->name,
-                'product_id' => $item->productVariant?->product_id,
-                'product_variant_id' => $item->product_variant_id,
-                'product_name' => $item->productVariant?->product?->name,
-                'variant_name' => $item->productVariant?->name,
-                'sku' => $item->productVariant?->sku,
-                'tax_rate' => $item->getAttribute('resolved_tax_rate') ?? 0.0,
-                'unit_id' => $item->unit_id,
-                'unit_name' => $item->unit?->name,
-                'unit_code' => $item->unit?->code,
-                'conversion_rate' => (string) $item->conversion_rate,
-                'base_quantity' => (string) $item->base_quantity,
-                'ordered_base_quantity' => (string) $item->ordered_base_quantity,
-                'remaining_base_quantity' => (string) $item->remaining_base_quantity,
-                'suggested_supplier_id' => $item->suggested_supplier_id,
-                'suggested_supplier_name' => $item->suggestedSupplier?->name,
-                'preferred_supplier_id' => $item->getAttribute('preferred_supplier_id'),
-                'supplier_catalogs' => $item->getAttribute('supplier_catalogs') ?? [],
-                'estimated_unit_price' => $item->estimated_unit_price !== null ? (string) $item->estimated_unit_price : null,
-                'notes' => $item->notes,
-            ]),
+            'data' => $items->map(function ($item) {
+                $activeSuggestedSupplier = $item->suggestedSupplier && $item->suggestedSupplier->is_active
+                    ? $item->suggestedSupplier
+                    : null;
+
+                return [
+                    'purchase_request_item_id' => $item->id,
+                    'purchase_request_id' => $item->purchase_request_id,
+                    'document_number' => $item->purchaseRequest?->document_number,
+                    'request_date' => $item->purchaseRequest?->request_date?->format('Y-m-d'),
+                    'required_date' => $item->purchaseRequest?->required_date?->format('Y-m-d'),
+                    'warehouse_id' => $item->purchaseRequest?->warehouse_id,
+                    'warehouse_name' => $item->purchaseRequest?->warehouse?->name,
+                    'branch_id' => $item->purchaseRequest?->branch_id,
+                    'branch_name' => $item->purchaseRequest?->branch?->name,
+                    'product_id' => $item->productVariant?->product_id,
+                    'product_variant_id' => $item->product_variant_id,
+                    'product_name' => $item->productVariant?->product?->name,
+                    'variant_name' => $item->productVariant?->name,
+                    'sku' => $item->productVariant?->sku,
+                    'tax_rate' => $item->getAttribute('resolved_tax_rate') ?? 0.0,
+                    'unit_id' => $item->unit_id,
+                    'unit_name' => $item->unit?->name,
+                    'unit_code' => $item->unit?->code,
+                    'conversion_rate' => (string) $item->conversion_rate,
+                    'base_quantity' => (string) $item->base_quantity,
+                    'ordered_base_quantity' => (string) $item->ordered_base_quantity,
+                    'remaining_base_quantity' => (string) $item->remaining_base_quantity,
+                    'suggested_supplier_id' => $activeSuggestedSupplier?->id,
+                    'suggested_supplier_name' => $activeSuggestedSupplier?->name,
+                    'preferred_supplier_id' => $item->getAttribute('preferred_supplier_id'),
+                    'supplier_catalogs' => $item->getAttribute('supplier_catalogs') ?? [],
+                    'estimated_unit_price' => $item->estimated_unit_price !== null ? (string) $item->estimated_unit_price : null,
+                    'notes' => $item->notes,
+                ];
+            })->values(),
+            'meta' => [
+                'has_more' => $hasMore,
+                'limit' => $limit,
+            ],
         ]);
     }
 
@@ -189,11 +246,9 @@ class PurchaseRequestController extends Controller
         return new PurchaseRequestResource($this->service->find($pr->id));
     }
 
-    public function approve(Request $request, int $id): PurchaseRequestResource
+    public function approve(ApprovePurchaseRequestRequest $request, int $id): PurchaseRequestResource
     {
-        $validated = $request->validate([
-            'notes' => ['nullable', 'string', 'max:1000'],
-        ]);
+        $validated = $request->validated();
         $pr = $this->service->approve($id, $validated['notes'] ?? null);
 
         return new PurchaseRequestResource($this->service->find($pr->id));
@@ -229,7 +284,7 @@ class PurchaseRequestController extends Controller
 
     public function convertToOrders(ConvertPurchaseRequestToOrdersRequest $request): JsonResponse
     {
-        $orders = \Illuminate\Database\Eloquent\Collection::make(
+        $orders = Collection::make(
             $this->service->convertToOrders($request->validated()['groups'])->all()
         );
         $orders->load([

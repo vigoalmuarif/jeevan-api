@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Product\Services;
 
 use Illuminate\Support\Carbon;
@@ -26,6 +28,7 @@ class AssortmentService
         $group = $this->group($id);
         $group->fill($data)->save();
         $this->rebuildGroupBranches($id);
+
         return $group->refresh();
     }
 
@@ -38,20 +41,25 @@ class AssortmentService
             DB::table('branch_assortment_groups')->where('merchant_id', $merchantId)->where('assortment_group_id', $id)->delete();
             DB::table('assortment_group_products')->where('merchant_id', $merchantId)->where('assortment_group_id', $id)->delete();
             $group->delete();
-            foreach ($branchIds as $branchId) $this->rebuildBranch((int) $branchId);
+            foreach ($branchIds as $branchId) {
+                $this->rebuildBranch((int) $branchId);
+            }
         });
     }
 
     public function syncVariants(int $groupId, array $variantIds): AssortmentGroup
     {
         $merchantId = $this->merchantId();
+
         return DB::transaction(function () use ($groupId, $variantIds, $merchantId) {
             $group = $this->group($groupId);
             $ids = collect($variantIds)->map(fn ($id) => (int) $id)->unique()->values();
             $count = DB::table('product_variants as pv')->join('products as p', 'p.id', '=', 'pv.product_id')
                 ->where('pv.merchant_id', $merchantId)->where('p.merchant_id', $merchantId)
                 ->whereNull('pv.deleted_at')->whereNull('p.deleted_at')->whereIn('pv.id', $ids)->count();
-            if ($count !== $ids->count()) throw ValidationException::withMessages(['variant_ids' => 'Satu atau lebih varian tidak tersedia untuk merchant ini.']);
+            if ($count !== $ids->count()) {
+                throw ValidationException::withMessages(['variant_ids' => 'Satu atau lebih varian tidak tersedia untuk merchant ini.']);
+            }
 
             DB::table('assortment_group_products')->where('merchant_id', $merchantId)->where('assortment_group_id', $group->id)->delete();
             $now = now();
@@ -62,6 +70,7 @@ class AssortmentService
                 ])->all());
             }
             $this->rebuildGroupBranches($group->id);
+
             return $group->loadCount('variants');
         });
     }
@@ -69,19 +78,25 @@ class AssortmentService
     public function syncBranchGroups(int $branchId, array $groupIds): array
     {
         $merchantId = $this->merchantId();
+
         return DB::transaction(function () use ($branchId, $groupIds, $merchantId) {
             $this->assertBranch($branchId, $merchantId);
             $ids = collect($groupIds)->map(fn ($id) => (int) $id)->unique()->values();
             $count = AssortmentGroup::query()->where('merchant_id', $merchantId)->where('is_active', true)->whereIn('id', $ids)->count();
-            if ($count !== $ids->count()) throw ValidationException::withMessages(['assortment_group_ids' => 'Satu atau lebih grup tidak aktif atau bukan milik merchant ini.']);
+            if ($count !== $ids->count()) {
+                throw ValidationException::withMessages(['assortment_group_ids' => 'Satu atau lebih grup tidak aktif atau bukan milik merchant ini.']);
+            }
 
             DB::table('branch_assortment_groups')->where('merchant_id', $merchantId)->where('branch_id', $branchId)->delete();
             $now = now();
-            if ($ids->isNotEmpty()) DB::table('branch_assortment_groups')->insert($ids->map(fn ($id) => [
-                'merchant_id' => $merchantId, 'branch_id' => $branchId, 'assortment_group_id' => $id,
-                'effective_from' => null, 'effective_until' => null, 'created_at' => $now, 'updated_at' => $now,
-            ])->all());
+            if ($ids->isNotEmpty()) {
+                DB::table('branch_assortment_groups')->insert($ids->map(fn ($id) => [
+                    'merchant_id' => $merchantId, 'branch_id' => $branchId, 'assortment_group_id' => $id,
+                    'effective_from' => null, 'effective_until' => null, 'created_at' => $now, 'updated_at' => $now,
+                ])->all());
+            }
             $this->rebuildBranch($branchId);
+
             return $this->activeProducts($branchId);
         });
     }
@@ -93,7 +108,9 @@ class AssortmentService
         $valid = DB::table('product_variants as pv')->join('products as p', 'p.id', '=', 'pv.product_id')
             ->where('pv.id', $variantId)->where('pv.merchant_id', $merchantId)->where('p.merchant_id', $merchantId)
             ->whereNull('pv.deleted_at')->whereNull('p.deleted_at')->exists();
-        if (! $valid) throw ValidationException::withMessages(['variant' => 'Varian tidak tersedia untuk merchant ini.']);
+        if (! $valid) {
+            throw ValidationException::withMessages(['variant' => 'Varian tidak tersedia untuk merchant ini.']);
+        }
 
         DB::transaction(function () use ($merchantId, $branchId, $variantId, $data) {
             DB::table('branch_product_overrides')->updateOrInsert(
@@ -102,6 +119,7 @@ class AssortmentService
             );
             $this->rebuildBranch($branchId);
         });
+
         return $this->activeProducts($branchId);
     }
 
@@ -113,6 +131,7 @@ class AssortmentService
             DB::table('branch_product_overrides')->where('merchant_id', $merchantId)->where('branch_id', $branchId)->where('product_variant_id', $variantId)->delete();
             $this->rebuildBranch($branchId);
         });
+
         return $this->activeProducts($branchId);
     }
 
@@ -120,6 +139,7 @@ class AssortmentService
     {
         $merchantId = $this->merchantId();
         $this->assertBranch($branchId, $merchantId);
+
         return DB::table('branch_active_products as bap')
             ->join('product_variants as pv', 'pv.id', '=', 'bap.product_variant_id')
             ->join('products as p', 'p.id', '=', 'pv.product_id')
@@ -201,7 +221,7 @@ class AssortmentService
 
         $trimmedSearch = trim((string) $search);
         if ($trimmedSearch !== '') {
-            $like = '%' . mb_strtolower($trimmedSearch) . '%';
+            $like = '%'.mb_strtolower($trimmedSearch).'%';
             $branchQuery->where(function ($q) use ($like) {
                 $q->whereRaw('LOWER(name) LIKE ?', [$like])
                     ->orWhereRaw('LOWER(code) LIKE ?', [$like]);
@@ -282,42 +302,51 @@ class AssortmentService
             return;
         }
 
-        $now = now();
-        $affectedBranchIds = [];
+        $branchIds = array_values(array_unique(array_map(
+            static fn (array $entry): int => (int) $entry['branch_id'],
+            $overrides,
+        )));
+        $this->assertBranches($branchIds, $merchantId);
 
+        $now = now();
+        $rowsByKey = [];
         foreach ($overrides as $entry) {
             $branchId = (int) $entry['branch_id'];
             $overrideType = (string) $entry['override_type'];
-            $this->assertBranch($branchId, $merchantId);
-            $affectedBranchIds[$branchId] = true;
 
             foreach ($variantIds as $variantId) {
-                DB::table('branch_product_overrides')->updateOrInsert(
-                    [
-                        'merchant_id' => $merchantId,
-                        'branch_id' => $branchId,
-                        'product_variant_id' => $variantId,
-                    ],
-                    [
-                        'override_type' => $overrideType,
-                        'reason' => null,
-                        'is_active' => true,
-                        'updated_at' => $now,
-                        'created_at' => $now,
-                    ]
-                );
+                $rowsByKey["{$branchId}:{$variantId}"] = [
+                    'merchant_id' => $merchantId,
+                    'branch_id' => $branchId,
+                    'product_variant_id' => $variantId,
+                    'override_type' => $overrideType,
+                    'reason' => null,
+                    'is_active' => true,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
             }
         }
 
-        foreach (array_keys($affectedBranchIds) as $branchId) {
-            $this->rebuildBranch((int) $branchId);
+        foreach (array_chunk(array_values($rowsByKey), 500) as $chunk) {
+            DB::table('branch_product_overrides')->upsert(
+                $chunk,
+                ['branch_id', 'product_variant_id'],
+                ['override_type', 'reason', 'is_active', 'updated_at'],
+            );
+        }
+
+        foreach ($branchIds as $branchId) {
+            $this->rebuildBranch($branchId);
         }
     }
 
     public function refreshVariants(array $variantIds): void
     {
         $merchantId = $this->merchantId();
-        if ($variantIds === []) return;
+        if ($variantIds === []) {
+            return;
+        }
         $branchIds = DB::table('assortment_group_products as agp')
             ->join('branch_assortment_groups as bag', 'bag.assortment_group_id', '=', 'agp.assortment_group_id')
             ->where('agp.merchant_id', $merchantId)->where('bag.merchant_id', $merchantId)
@@ -325,14 +354,18 @@ class AssortmentService
             ->merge(DB::table('branch_product_overrides')->where('merchant_id', $merchantId)
                 ->whereIn('product_variant_id', $variantIds)->pluck('branch_id'))
             ->unique();
-        foreach ($branchIds as $branchId) $this->rebuildBranch((int) $branchId);
+        foreach ($branchIds as $branchId) {
+            $this->rebuildBranch((int) $branchId);
+        }
     }
 
     private function rebuildGroupBranches(int $groupId): void
     {
         $merchantId = $this->merchantId();
         $branchIds = DB::table('branch_assortment_groups')->where('merchant_id', $merchantId)->where('assortment_group_id', $groupId)->pluck('branch_id');
-        foreach ($branchIds as $branchId) $this->rebuildBranch((int) $branchId);
+        foreach ($branchIds as $branchId) {
+            $this->rebuildBranch((int) $branchId);
+        }
     }
 
     private function rebuildBranch(int $branchId): void
@@ -347,31 +380,59 @@ class AssortmentService
             ->where('bag.merchant_id', $merchantId)->where('bag.branch_id', $branchId)
             ->where('ag.merchant_id', $merchantId)->where('ag.is_active', true)->whereNull('ag.deleted_at')
             ->where('agp.merchant_id', $merchantId)->where('pv.merchant_id', $merchantId)->where('p.merchant_id', $merchantId)
-            ->where('pv.is_active', true)->where('p.is_active', true)->where('p.can_be_sold', true)->where('p.can_be_sold', true)->whereNull('pv.deleted_at')->whereNull('p.deleted_at')
+            ->where('pv.is_active', true)->where('p.is_active', true)->where('p.can_be_sold', true)->whereNull('pv.deleted_at')->whereNull('p.deleted_at')
             ->where(fn ($q) => $q->whereNull('bag.effective_from')->orWhereDate('bag.effective_from', '<=', $today))
             ->where(fn ($q) => $q->whereNull('bag.effective_until')->orWhereDate('bag.effective_until', '>=', $today))
             ->distinct()->pluck('pv.id')->map(fn ($id) => (int) $id)->all();
 
         $active = array_fill_keys($groupVariants, 'assortment');
-        $eligibleVariants = DB::table('product_variants as pv')->join('products as p', 'p.id', '=', 'pv.product_id')
-            ->where('pv.merchant_id', $merchantId)->where('p.merchant_id', $merchantId)
-            ->where('pv.is_active', true)->where('p.is_active', true)->where('p.can_be_sold', true)
-            ->whereNull('pv.deleted_at')->whereNull('p.deleted_at')->pluck('pv.id')->map(fn ($id) => (int) $id)->all();
-        $overrides = DB::table('branch_product_overrides')->where('merchant_id', $merchantId)
-            ->where('branch_id', $branchId)->where('is_active', true)->get();
-        foreach ($overrides as $override) {
-            if (! in_array((int) $override->product_variant_id, $eligibleVariants, true)) continue;
-            if ($override->override_type === 'include') $active[(int) $override->product_variant_id] = 'override_include';
-            else unset($active[(int) $override->product_variant_id]);
+        $overrides = DB::table('branch_product_overrides')
+            ->where('merchant_id', $merchantId)
+            ->where('branch_id', $branchId)
+            ->where('is_active', true)
+            ->get(['product_variant_id', 'override_type']);
+
+        if ($overrides->isNotEmpty()) {
+            $overrideVariantIds = $overrides->pluck('product_variant_id')->map(fn ($id) => (int) $id)->unique()->values()->all();
+            $eligibleVariants = DB::table('product_variants as pv')
+                ->join('products as p', 'p.id', '=', 'pv.product_id')
+                ->where('pv.merchant_id', $merchantId)
+                ->where('p.merchant_id', $merchantId)
+                ->whereIn('pv.id', $overrideVariantIds)
+                ->where('pv.is_active', true)
+                ->where('p.is_active', true)
+                ->where('p.can_be_sold', true)
+                ->whereNull('pv.deleted_at')
+                ->whereNull('p.deleted_at')
+                ->pluck('pv.id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+            $eligibleSet = array_flip($eligibleVariants);
+
+            foreach ($overrides as $override) {
+                $variantId = (int) $override->product_variant_id;
+                if (! isset($eligibleSet[$variantId])) {
+                    continue;
+                }
+                if ($override->override_type === 'include') {
+                    $active[$variantId] = 'override_include';
+                } else {
+                    unset($active[$variantId]);
+                }
+            }
         }
 
         DB::table('branch_active_products')->where('merchant_id', $merchantId)->where('branch_id', $branchId)->delete();
-        if ($active) {
+        if ($active !== []) {
             $now = now();
-            DB::table('branch_active_products')->insert(collect($active)->map(fn ($source, $variantId) => [
+            $rows = collect($active)->map(fn ($source, $variantId) => [
                 'merchant_id' => $merchantId, 'branch_id' => $branchId, 'product_variant_id' => $variantId,
                 'source' => $source, 'resolved_at' => $now, 'created_at' => $now, 'updated_at' => $now,
-            ])->values()->all());
+            ])->values()->all();
+
+            foreach (array_chunk($rows, 500) as $chunk) {
+                DB::table('branch_active_products')->insert($chunk);
+            }
         }
     }
 
@@ -382,13 +443,35 @@ class AssortmentService
 
     private function assertBranch(int $branchId, int $merchantId): void
     {
-        $exists = DB::table('branches')->where('id', $branchId)->where('merchant_id', $merchantId)->where('is_active', true)->whereNull('deleted_at')->exists();
-        if (! $exists) throw ValidationException::withMessages(['branch_id' => 'Cabang tidak aktif atau bukan milik merchant ini.']);
+        $this->assertBranches([$branchId], $merchantId);
+    }
+
+    /**
+     * @param  array<int, int>  $branchIds
+     */
+    private function assertBranches(array $branchIds, int $merchantId): void
+    {
+        $uniqueIds = array_values(array_unique(array_filter(array_map('intval', $branchIds), static fn (int $id): bool => $id > 0)));
+        if ($uniqueIds === []) {
+            return;
+        }
+
+        $validCount = DB::table('branches')
+            ->whereIn('id', $uniqueIds)
+            ->where('merchant_id', $merchantId)
+            ->where('is_active', true)
+            ->whereNull('deleted_at')
+            ->count();
+
+        if ($validCount !== count($uniqueIds)) {
+            throw ValidationException::withMessages(['branch_id' => 'Cabang tidak aktif atau bukan milik merchant ini.']);
+        }
     }
 
     private function merchantId(): int
     {
         abort_unless(MerchantContext::check(), 403, 'Merchant context is required.');
+
         return (int) MerchantContext::id();
     }
 }

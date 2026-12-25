@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Modules\ExtPurchaseRequest\Services;
 
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use LogicException;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\ExtPurchaseRequest\Enums\PurchaseRequestStatus;
 use Modules\ExtPurchaseRequest\Models\PurchaseRequest;
 use Modules\ExtPurchaseRequest\Models\PurchaseRequestItem;
 use Modules\ExtPurchaseRequest\Models\PurchaseRequestOrderLink;
+use Modules\Purchase\Contracts\PurchaseOrderRequestLinkResolver;
 use Modules\Purchase\Exceptions\PurchaseRuleException;
 use Modules\Purchase\Models\PurchaseOrder;
 
@@ -20,12 +23,12 @@ use Modules\Purchase\Models\PurchaseOrder;
  * Dipisahkan dari PurchaseRequestService agar TIDAK ada ketergantungan melingkar.
  * Semua method mutasi WAJIB dipanggil di dalam DB::transaction() pemanggilnya.
  */
-class PurchaseRequestOrderLinker
+class PurchaseRequestOrderLinker implements PurchaseOrderRequestLinkResolver
 {
     /**
      * Hubungkan item PR ke item PO: qty dipesan item PR bertambah, link dibuat, status PR dihitung ulang.
      *
-     * @param list<array{purchase_request_item_id:int, purchase_order_item_id:int, base_quantity:string}> $allocations
+     * @param  list<array{purchase_request_item_id:int, purchase_order_item_id:int, base_quantity:string}>  $allocations
      */
     public function link(array $allocations): void
     {
@@ -83,10 +86,52 @@ class PurchaseRequestOrderLinker
     public function hasLinks(PurchaseOrder $order): bool
     {
         $this->requireMerchant();
+        if (! Schema::hasTable('purchase_request_order_links')) {
+            return false;
+        }
 
         return PurchaseRequestOrderLink::query()
             ->whereIn('purchase_order_item_id', $order->items()->pluck('id'))
             ->exists();
+    }
+
+    /**
+     * @return list<array{id: int, document_number: string, request_date: ?string}>
+     */
+    public function getLinkedRequestsForOrder(PurchaseOrder $order): array
+    {
+        $merchantId = $this->requireMerchant();
+        if (! Schema::hasTable('purchase_request_order_links') || ! Schema::hasTable('purchase_requests') || ! Schema::hasTable('purchase_request_items')) {
+            return [];
+        }
+
+        $orderItemIds = $order->relationLoaded('items')
+            ? $order->items->pluck('id')->filter()->values()->all()
+            : $order->items()->pluck('id')->filter()->values()->all();
+
+        if ($orderItemIds === []) {
+            return [];
+        }
+
+        return DB::table('purchase_request_order_links as prol')
+            ->join('purchase_request_items as pri', 'pri.id', '=', 'prol.purchase_request_item_id')
+            ->join('purchase_requests as pr', 'pr.id', '=', 'pri.purchase_request_id')
+            ->where('prol.merchant_id', $merchantId)
+            ->where('pri.merchant_id', $merchantId)
+            ->where('pr.merchant_id', $merchantId)
+            ->whereNull('pr.deleted_at')
+            ->whereIn('prol.purchase_order_item_id', $orderItemIds)
+            ->orderBy('pr.id')
+            ->select(['pr.id', 'pr.document_number', 'pr.request_date'])
+            ->get()
+            ->unique('id')
+            ->values()
+            ->map(static fn (object $row): array => [
+                'id' => (int) $row->id,
+                'document_number' => (string) $row->document_number,
+                'request_date' => $row->request_date ? substr((string) $row->request_date, 0, 10) : null,
+            ])
+            ->all();
     }
 
     /**
@@ -130,9 +175,86 @@ class PurchaseRequestOrderLinker
     }
 
     /**
+     * Lepas sisa kuantitas link PR yang belum diterima saat PO ditutup (close)
+     * atau saat penerimaan pada PO tertutup di-void. Bersifat idempoten.
+     */
+    public function releaseUnreceived(PurchaseOrder $order): void
+    {
+        $this->assertInTransaction();
+        $this->requireMerchant();
+
+        $poItems = $order->items()
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get(['id', 'received_base_quantity'])
+            ->keyBy('id');
+
+        if ($poItems->isEmpty()) {
+            return;
+        }
+
+        $links = PurchaseRequestOrderLink::query()
+            ->whereIn('purchase_order_item_id', $poItems->keys()->all())
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+
+        if ($links->isEmpty()) {
+            return;
+        }
+
+        [$requests, $items] = $this->lockByItemIds(
+            $links->pluck('purchase_request_item_id')->unique()->values()->all()
+        );
+
+        foreach ($links->groupBy('purchase_order_item_id') as $poItemId => $itemLinks) {
+            $totalLinked = '0.0000';
+            foreach ($itemLinks as $link) {
+                $totalLinked = bcadd($totalLinked, (string) $link->base_quantity, 4);
+            }
+
+            $received = bcadd((string) ($poItems->get((int) $poItemId)?->received_base_quantity ?? '0'), '0', 4);
+            $excessToRelease = bcsub($totalLinked, $received, 4);
+
+            if (bccomp($excessToRelease, '0', 4) <= 0) {
+                continue;
+            }
+
+            foreach ($itemLinks->sortByDesc('id') as $link) {
+                if (bccomp($excessToRelease, '0', 4) <= 0) {
+                    break;
+                }
+
+                $linkQty = bcadd((string) $link->base_quantity, '0', 4);
+                $releaseQty = bccomp($linkQty, $excessToRelease, 4) <= 0 ? $linkQty : $excessToRelease;
+
+                $prItem = $items->get($link->purchase_request_item_id);
+                if ($prItem) {
+                    $newOrdered = bcsub((string) $prItem->ordered_base_quantity, $releaseQty, 4);
+                    if (bccomp($newOrdered, '0', 4) < 0) {
+                        $newOrdered = '0.0000';
+                    }
+                    $prItem->forceFill(['ordered_base_quantity' => $newOrdered])->save();
+                }
+
+                $remainingLinkQty = bcsub($linkQty, $releaseQty, 4);
+                if (bccomp($remainingLinkQty, '0', 4) <= 0) {
+                    $link->delete();
+                } else {
+                    $link->forceFill(['base_quantity' => $remainingLinkQty])->save();
+                }
+
+                $excessToRelease = bcsub($excessToRelease, $releaseQty, 4);
+            }
+        }
+
+        $this->syncStatuses($requests->keys()->all());
+    }
+
+    /**
      * Status PR TURUNAN dari qty dipesan.
      *
-     * @param list<int> $requestIds
+     * @param  list<int>  $requestIds
      */
     public function syncStatuses(array $requestIds): void
     {
@@ -166,8 +288,8 @@ class PurchaseRequestOrderLinker
     }
 
     /**
-     * @param list<int> $itemIds
-     * @return array{0: \Illuminate\Support\Collection<int,PurchaseRequest>, 1: \Illuminate\Support\Collection<int,PurchaseRequestItem>}
+     * @param  list<int>  $itemIds
+     * @return array{0: Collection<int,PurchaseRequest>, 1: Collection<int,PurchaseRequestItem>}
      */
     private function lockByItemIds(array $itemIds): array
     {

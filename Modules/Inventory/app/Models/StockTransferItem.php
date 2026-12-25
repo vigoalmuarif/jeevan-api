@@ -16,6 +16,17 @@ class StockTransferItem extends BaseModel
 {
     use BelongsToMerchant;
 
+    /** @var array<int, array<string, mixed>> */
+    public array $availableUnits = [];
+
+    public ?string $baseUnitCode = null;
+
+    public ?float $sourceStockQuantity = null;
+
+    public ?float $destinationStockQuantity = null;
+
+    public ?bool $canViewCost = null;
+
     protected $fillable = ['product_variant_id', 'unit_id', 'unit_quantity', 'conversion_rate', 'base_quantity', 'notes'];
 
     protected $attributes = ['variance_base_quantity' => 0];

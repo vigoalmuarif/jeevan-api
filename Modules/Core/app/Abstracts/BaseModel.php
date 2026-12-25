@@ -14,4 +14,9 @@ abstract class BaseModel extends Model
             'metadata' => 'array',
         ];
     }
+
+    public static function clearGuardableColumnsCache(): void
+    {
+        static::$guardableColumns = [];
+    }
 }

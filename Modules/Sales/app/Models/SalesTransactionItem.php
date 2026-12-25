@@ -32,6 +32,7 @@ class SalesTransactionItem extends BaseModel
             'total_cogs' => 'decimal:2',
             'discount_value' => 'decimal:2',
             'discount_amount' => 'decimal:2',
+            'order_discount_allocated' => 'decimal:2',
             'tax_rate' => 'decimal:2',
             'tax_amount' => 'decimal:2',
             'subtotal' => 'decimal:2',
@@ -62,6 +63,12 @@ class SalesTransactionItem extends BaseModel
     public function modifiers(): HasMany
     {
         return $this->hasMany(SalesTransactionItemModifier::class, 'sales_transaction_item_id')
+            ->orderBy('id');
+    }
+
+    public function components(): HasMany
+    {
+        return $this->hasMany(SalesTransactionItemComponent::class, 'sales_transaction_item_id')
             ->orderBy('id');
     }
 }

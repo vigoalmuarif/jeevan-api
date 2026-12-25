@@ -6,6 +6,7 @@ namespace Modules\ExtPurchaseRequest\Transformers;
 
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
+use Modules\Purchase\Support\Numeric;
 
 class PurchaseRequestListResource extends JsonResource
 {
@@ -13,15 +14,16 @@ class PurchaseRequestListResource extends JsonResource
     {
         $estimatedTotal = '0.00';
         if (isset($this->estimated_total_sum)) {
-            $estimatedTotal = number_format((float) $this->estimated_total_sum, 2, '.', '');
+            $estimatedTotal = Numeric::roundHalfUp($this->estimated_total_sum, 2);
         } elseif ($this->relationLoaded('items')) {
+            $sum = '0.0000';
             foreach ($this->items as $item) {
                 if ($item->estimated_unit_price !== null) {
                     $line = bcmul((string) $item->unit_quantity, (string) $item->estimated_unit_price, 4);
-                    $estimatedTotal = bcadd($estimatedTotal, $line, 4);
+                    $sum = bcadd($sum, $line, 4);
                 }
             }
-            $estimatedTotal = number_format((float) $estimatedTotal, 2, '.', '');
+            $estimatedTotal = Numeric::roundHalfUp($sum, 2);
         }
 
         return [
@@ -35,9 +37,15 @@ class PurchaseRequestListResource extends JsonResource
             'warehouse_name' => $this->warehouse?->name,
             'branch_id' => $this->branch_id,
             'branch_name' => $this->branch?->name,
+            'stock_request_id' => $this->stock_request_id,
+            'stock_request_number' => $this->relationLoaded('stockRequest') ? $this->stockRequest?->document_number : null,
             'items_count' => (int) ($this->items_count ?? $this->items?->count() ?? 0),
+            'ordered_percentage' => (int) ($this->getAttribute('ordered_percentage') ?? 0),
             'estimated_total' => $estimatedTotal,
+            'created_by' => $this->created_by,
             'created_by_name' => $this->creator?->name,
+            'current_approval_step' => $this->getAttribute('current_approval_step'),
+            'can_current_user_approve' => $this->getAttribute('can_current_user_approve'),
             'notes' => $this->notes,
             'created_at' => $this->created_at?->toISOString(),
         ];

@@ -24,8 +24,20 @@ class StorePurchaseInvoiceRequest extends FormRequest
 
         return [
             'invoice_type' => ['sometimes', Rule::in(['goods', 'expense'])],
-            'supplier_id' => ['required', 'integer', Rule::exists('suppliers', 'id')->where('merchant_id', $merchantId)],
-            'branch_id' => ['nullable', 'integer', Rule::exists('branches', 'id')->where('merchant_id', $merchantId)],
+            'supplier_id' => [
+                'required', 'integer',
+                Rule::exists('suppliers', 'id')
+                    ->where('merchant_id', $merchantId)
+                    ->where('is_active', true)
+                    ->whereNull('deleted_at'),
+            ],
+            'branch_id' => [
+                'nullable', 'integer',
+                Rule::exists('branches', 'id')
+                    ->where('merchant_id', $merchantId)
+                    ->where('is_active', true)
+                    ->whereNull('deleted_at'),
+            ],
             'supplier_invoice_number' => ['required', 'string', 'max:50'],
             'tax_invoice_number' => ['nullable', 'string', 'max:50'],
             'tax_invoice_date' => ['nullable', 'date'],

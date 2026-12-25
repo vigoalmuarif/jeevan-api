@@ -2,10 +2,11 @@
 
 namespace Modules\Operational\Services;
 
-use Modules\Operational\Models\Branch;
+use Illuminate\Support\Facades\Schema;
 use Modules\Core\Abstracts\BaseService;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Merchant\Models\MerchantModule;
+use Modules\Operational\Models\Branch;
 
 class BranchDetailService extends BaseService
 {
@@ -13,40 +14,53 @@ class BranchDetailService extends BaseService
     {
         $branch->loadMissing(['region', 'mainWarehouse', 'province', 'regency', 'district', 'village']);
 
+        $hasSystemOutletCol = Schema::hasColumn('warehouses', 'is_system_outlet');
+        $physicalCount = $hasSystemOutletCol
+            ? $branch->warehouses()->where('warehouses.is_system_outlet', false)->count()
+            : 0;
+
+        $mainIsSystemOutlet = $branch->mainWarehouse
+            ? (bool) ($branch->mainWarehouse->is_system_outlet ?? false)
+            : true;
+
         return [
-            'id'             => $branch->id,
-            'name'           => $branch->name,
-            'slug'           => $branch->slug,
-            'code'           => $branch->code,
-            'is_main'        => (bool) $branch->is_main,
-            'is_active'      => (bool) $branch->is_active,
-            'email'          => $branch->email,
-            'phone'          => $branch->phone,
+            'id' => $branch->id,
+            'name' => $branch->name,
+            'slug' => $branch->slug,
+            'code' => $branch->code,
+            'is_main' => (bool) $branch->is_main,
+            'is_active' => (bool) $branch->is_active,
+            'email' => $branch->email,
+            'phone' => $branch->phone,
             'receipt_header' => $branch->receipt_header,
             'receipt_footer' => $branch->receipt_footer,
-            'address'        => [
-                'street'      => $branch->address,
+            'address' => [
+                'street' => $branch->address,
                 'postal_code' => $branch->postal_code,
-                'village'     => $branch->village?->nama,
-                'district'    => $branch->district?->nama,
-                'regency'     => $branch->regency?->nama,
-                'province'    => $branch->province?->nama,
+                'village' => $branch->village?->nama,
+                'district' => $branch->district?->nama,
+                'regency' => $branch->regency?->nama,
+                'province' => $branch->province?->nama,
             ],
-            'region'         => $branch->region ? [
-                'id'   => $branch->region->id,
+            'region' => $branch->region ? [
+                'id' => $branch->region->id,
                 'name' => $branch->region->name,
                 'code' => $branch->region->code,
                 'type' => $branch->region->type,
             ] : null,
             'main_warehouse' => $branch->mainWarehouse ? [
-                'id'   => $branch->mainWarehouse->id,
+                'id' => $branch->mainWarehouse->id,
                 'name' => $branch->mainWarehouse->name,
                 'code' => $branch->mainWarehouse->code,
+                'type' => $branch->mainWarehouse->type ?? 'storage',
+                'is_system_outlet' => (bool) ($branch->mainWarehouse->is_system_outlet ?? false),
             ] : null,
+            'pos_stock_source' => $branch->mainWarehouse ? ($mainIsSystemOutlet ? 'outlet' : 'warehouse') : 'outlet',
             'total_warehouses' => $branch->warehouses()->count(),
-            'total_users'      => $branch->users()->count(),
-            'created_at'       => $branch->created_at?->toISOString(),
-            'updated_at'       => $branch->updated_at?->toISOString(),
+            'physical_warehouses_count' => $physicalCount,
+            'total_users' => $branch->users()->count(),
+            'created_at' => $branch->created_at?->toISOString(),
+            'updated_at' => $branch->updated_at?->toISOString(),
         ];
     }
 
@@ -57,28 +71,29 @@ class BranchDetailService extends BaseService
                 ->select('users.id', 'users.name', 'users.username', 'users.phone', 'users.email', 'users.is_active')
                 ->with('roles:id,name')
                 ->get()
-                ->map(fn($user) => [
-                    'id'        => $user->id,
-                    'name'      => $user->name,
-                    'username'  => $user->username,
-                    'phone'     => $user->phone,
-                    'email'     => $user->email,
+                ->map(fn ($user) => [
+                    'id' => $user->id,
+                    'name' => $user->name,
+                    'username' => $user->username,
+                    'phone' => $user->phone,
+                    'email' => $user->email,
                     'is_active' => (bool) $user->is_active,
-                    'roles'     => $user->roles->pluck('name'),
+                    'roles' => $user->roles->pluck('name'),
                 ]),
 
             'warehouses' => $branch->warehouses()
                 ->with('regions:id,name,code')
                 ->get()
-                ->map(fn($wh) => [
-                    'id'         => $wh->id,
-                    'code'       => $wh->code,
-                    'name'       => $wh->name,
-                    'type'       => $wh->type,
+                ->map(fn ($wh) => [
+                    'id' => $wh->id,
+                    'code' => $wh->code,
+                    'name' => $wh->name,
+                    'type' => $wh->type,
+                    'is_system_outlet' => (bool) ($wh->is_system_outlet ?? false),
                     'is_primary' => (bool) ($wh->pivot->is_primary ?? false),
-                    'is_active'  => (bool) $wh->is_active,
-                    'regions'    => $wh->regions->map(fn($r) => [
-                        'id'   => $r->id,
+                    'is_active' => (bool) $wh->is_active,
+                    'regions' => $wh->regions->map(fn ($r) => [
+                        'id' => $r->id,
                         'name' => $r->name,
                         'code' => $r->code,
                     ]),
@@ -92,9 +107,9 @@ class BranchDetailService extends BaseService
         // Placeholder untuk sekarang
         return [
             'today_transactions' => 0,
-            'today_revenue'      => 0,
+            'today_revenue' => 0,
             'month_transactions' => 0,
-            'month_revenue'      => 0,
+            'month_revenue' => 0,
         ];
     }
 
@@ -103,7 +118,7 @@ class BranchDetailService extends BaseService
         $merchantId = MerchantContext::id();
 
         return MerchantModule::where('merchant_id', $merchantId)
-            ->whereHas('module', fn($q) => $q->where('slug', 'sales'))
+            ->whereHas('module', fn ($q) => $q->where('slug', 'sales'))
             ->exists();
     }
 }

@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Product\Services;
 
 use Illuminate\Support\Facades\DB;
@@ -9,7 +11,6 @@ use Modules\Core\Helpers\MerchantContext;
 use Modules\Product\Models\Product;
 use Modules\Product\Models\ProductVariant;
 use Modules\Product\Models\ProductVariantUnit;
-use Modules\Product\Models\ProductUnitConversion;
 
 class ProductVariantUnitService
 {
@@ -41,15 +42,51 @@ class ProductVariantUnitService
                 'conversion_value' => $data['conversion_value'],
                 'is_base' => false,
             ]);
-            $targetUnit = null;
-            foreach ($product->variants()->get() as $productVariant) {
-                $existing = ProductVariantUnit::withTrashed()
+            $variants = $product->variants()->get(['id']);
+            $variantIds = $variants->pluck('id')->all();
+
+            $existingByVariant = $variantIds === []
+                ? collect()
+                : ProductVariantUnit::withTrashed()
                     ->where('merchant_id', $merchantId)
-                    ->where('product_variant_id', $productVariant->id)
+                    ->whereIn('product_variant_id', $variantIds)
                     ->where('unit_id', $conversion->unit_id)
-                    ->first();
-                if ($existing && ! $existing->trashed()) {
+                    ->get()
+                    ->keyBy('product_variant_id');
+
+            foreach ($existingByVariant as $existing) {
+                if (! $existing->trashed()) {
                     throw ValidationException::withMessages(['unit_id' => 'Satuan ini sudah terdapat pada salah satu varian produk.']);
+                }
+            }
+
+            $siblingBarcodes = $existingByVariant
+                ->reject(fn ($existing): bool => (int) $existing->product_variant_id === (int) $variant->id || $existing->barcode === null)
+                ->pluck('barcode')
+                ->unique()
+                ->values()
+                ->all();
+
+            $collidingBarcodes = $siblingBarcodes === []
+                ? []
+                : ProductVariantUnit::query()
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('barcode', $siblingBarcodes)
+                    ->pluck('barcode')
+                    ->flip()
+                    ->all();
+
+            $targetUnit = null;
+            $now = now();
+            $rowsToInsert = [];
+
+            foreach ($variants as $productVariant) {
+                $existing = $existingByVariant->get($productVariant->id);
+                $isTarget = (int) $productVariant->id === (int) $variant->id;
+
+                $siblingBarcode = $existing?->barcode;
+                if ($existing && ! $isTarget && $siblingBarcode !== null && isset($collidingBarcodes[$siblingBarcode])) {
+                    $siblingBarcode = null;
                 }
 
                 $attributes = [
@@ -57,26 +94,36 @@ class ProductVariantUnitService
                     'conversion_value' => $conversion->conversion_value,
                     'is_base' => false,
                     'is_active' => true,
-                    'barcode' => $productVariant->id === $variant->id ? ($data['barcode'] ?? null) : ($existing?->barcode),
-                    'cost' => $productVariant->id === $variant->id ? ($data['cost'] ?? 0) : ($existing?->cost ?? 0),
-                    'default_price' => $productVariant->id === $variant->id ? ($data['default_price'] ?? 0) : ($existing?->default_price ?? 0),
+                    'barcode' => $isTarget ? ($data['barcode'] ?? null) : $siblingBarcode,
+                    'cost' => $isTarget ? ($data['cost'] ?? 0) : ($existing?->cost ?? 0),
+                    'default_price' => $isTarget ? ($data['default_price'] ?? 0) : ($existing?->default_price ?? 0),
                 ];
 
                 if ($existing) {
                     $existing->fill($attributes);
                     $existing->restore();
                     $existing->save();
-                    $unit = $existing->refresh();
-                } else {
-                    $unit = $productVariant->units()->create([
+                    if ($isTarget) {
+                        $targetUnit = $existing->refresh();
+                    }
+                } elseif ($isTarget) {
+                    $targetUnit = $productVariant->units()->create([
                         ...$attributes,
                         'unit_id' => $conversion->unit_id,
                     ]);
+                } else {
+                    $rowsToInsert[] = [
+                        ...$attributes,
+                        'product_variant_id' => $productVariant->id,
+                        'unit_id' => $conversion->unit_id,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ];
                 }
+            }
 
-                if ($productVariant->id === $variant->id) {
-                    $targetUnit = $unit;
-                }
+            if ($rowsToInsert !== []) {
+                DB::table('product_variant_units')->insert($rowsToInsert);
             }
 
             return $targetUnit ?? throw new \LogicException('Varian tujuan tidak ditemukan pada produk.');
@@ -136,18 +183,50 @@ class ProductVariantUnitService
                 throw ValidationException::withMessages(['unit' => 'Satuan dasar tidak dapat dihapus.']);
             }
 
+            $variantIds = $product->variants()->pluck('id')->all();
+            $targetUnitIds = $variantIds === []
+                ? []
+                : ProductVariantUnit::query()
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('product_variant_id', $variantIds)
+                    ->where('unit_id', $unit->unit_id)
+                    ->pluck('id')
+                    ->all();
+
+            if ($targetUnitIds !== []) {
+                if ($this->hasTable('product_recipe_items') && DB::table('product_recipe_items')
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('ingredient_variant_unit_id', $targetUnitIds)
+                    ->exists()) {
+                    throw ValidationException::withMessages([
+                        'unit' => 'Satuan tidak dapat dihapus karena masih digunakan sebagai bahan pada resep produk.',
+                    ]);
+                }
+
+                if ($this->hasTable('modifier_option_recipes') && DB::table('modifier_option_recipes')
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('ingredient_variant_unit_id', $targetUnitIds)
+                    ->exists()) {
+                    throw ValidationException::withMessages([
+                        'unit' => 'Satuan tidak dapat dihapus karena masih digunakan pada resep opsi modifier.',
+                    ]);
+                }
+            }
+
             $conversion->delete();
-            ProductVariantUnit::query()
-                ->where('merchant_id', $merchantId)
-                ->whereIn('product_variant_id', $product->variants()->pluck('id'))
-                ->where('unit_id', $unit->unit_id)
-                ->delete();
+            if ($variantIds !== []) {
+                ProductVariantUnit::query()
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('product_variant_id', $variantIds)
+                    ->where('unit_id', $unit->unit_id)
+                    ->delete();
+            }
         });
     }
 
     private function hasStockMutations(int $merchantId, array $variantIds): bool
     {
-        if ($variantIds === [] || ! Schema::hasTable('stock_mutations')) {
+        if ($variantIds === [] || ! $this->hasTable('stock_mutations')) {
             return false;
         }
 
@@ -157,9 +236,15 @@ class ProductVariantUnitService
             ->exists();
     }
 
+    private function hasTable(string $table): bool
+    {
+        return ! app()->runningUnitTests() || Schema::hasTable($table);
+    }
+
     private function merchantId(): int
     {
         abort_unless(MerchantContext::check(), 403, 'Merchant context is required.');
+
         return (int) MerchantContext::id();
     }
 }

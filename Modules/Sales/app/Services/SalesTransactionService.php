@@ -13,21 +13,31 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Models\PaymentMethod;
 use Modules\Inventory\Enums\MutationType;
 use Modules\Inventory\Services\StockService;
-use Modules\Product\Models\ModifierOption;
-use Modules\Product\Models\ProductVariantUnit;
 use Modules\Product\Services\PriceResolverService;
 use Modules\Sales\Enums\CashierShiftStatus;
 use Modules\Sales\Enums\SalesDiscountType;
 use Modules\Sales\Enums\SalesOrderType;
 use Modules\Sales\Enums\SalesPaymentMethod;
 use Modules\Sales\Enums\SalesTransactionStatus;
+use Modules\Sales\Enums\TransactionDiscountSource;
+use Modules\Sales\Enums\VoucherCodeStatus;
+use Modules\Sales\Enums\VoucherRedemptionStatus;
 use Modules\Sales\Models\CashierShift;
+use Modules\Sales\Models\Promotion;
 use Modules\Sales\Models\SalesPayment;
 use Modules\Sales\Models\SalesTransaction;
+use Modules\Sales\Models\SalesTransactionDiscount;
 use Modules\Sales\Models\SalesTransactionItem;
+use Modules\Sales\Models\SalesTransactionItemComponent;
 use Modules\Sales\Models\SalesTransactionItemModifier;
+use Modules\Sales\Models\Voucher;
+use Modules\Sales\Models\VoucherCode;
+use Modules\Sales\Models\VoucherRedemption;
+use Modules\Sales\Services\Pricing\PricingPipelineService;
+use Modules\User\Models\User;
 
 class SalesTransactionService
 {
@@ -37,6 +47,7 @@ class SalesTransactionService
         private readonly PriceResolverService $priceResolver,
         private readonly StockService $stockService,
         private readonly PosConfigResolver $configResolver,
+        private readonly ?PricingPipelineService $pricingPipeline = null,
     ) {}
 
     public function list(array $filters = []): LengthAwarePaginator
@@ -191,13 +202,18 @@ class SalesTransactionService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
-        $itemRelation = Schema::hasTable('sales_transaction_item_modifiers') ? 'items.modifiers' : 'items';
         $relations = [
             'branch:id,name',
             'customer:id,code,name,phone',
             'creator:id,name',
-            $itemRelation,
+            'items',
         ];
+        if (Schema::hasTable('sales_transaction_item_modifiers')) {
+            $relations[] = 'items.modifiers';
+        }
+        if (Schema::hasTable('sales_transaction_item_components')) {
+            $relations[] = 'items.components';
+        }
         if (Schema::hasTable('dining_tables')) {
             $relations[] = 'diningTable:id,code,name';
         }
@@ -219,7 +235,6 @@ class SalesTransactionService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
-        $itemRelation = Schema::hasTable('sales_transaction_item_modifiers') ? 'items.modifiers' : 'items';
         $relations = [
             'branch:id,name',
             'warehouse:id,name',
@@ -227,11 +242,23 @@ class SalesTransactionService
             'customer:id,code,name,phone',
             'creator:id,name',
             'voider:id,name',
-            $itemRelation,
+            'items',
             'payments',
         ];
+        if (Schema::hasTable('sales_transaction_item_modifiers')) {
+            $relations[] = 'items.modifiers';
+        }
+        if (Schema::hasTable('sales_transaction_item_components')) {
+            $relations[] = 'items.components';
+        }
         if (Schema::hasTable('dining_tables')) {
             $relations[] = 'diningTable:id,code,name';
+        }
+        if (Schema::hasTable('sales_transaction_discounts')) {
+            $relations[] = Schema::hasTable('reason_codes')
+                ? 'appliedDiscounts.reasonCode:id,code,name'
+                : 'appliedDiscounts';
+            $relations[] = 'appliedDiscounts.authorizer:id,name';
         }
 
         $tx = SalesTransaction::query()
@@ -279,12 +306,12 @@ class SalesTransactionService
                     }
                 }
 
-            // 2. Validasi cabang, gudang utama, dan customer (jika diisi).
-            $branchInfo = $this->catalogService->resolveBranchWarehouse((int) $data['branch_id']);
-            $branchId = $branchInfo['branch_id'];
-            $warehouseId = $branchInfo['warehouse_id'];
+                // 2. Validasi cabang, gudang utama, dan customer (jika diisi).
+                $branchInfo = $this->catalogService->resolveBranchWarehouse((int) $data['branch_id']);
+                $branchId = $branchInfo['branch_id'];
+                $warehouseId = $branchInfo['warehouse_id'];
 
-            $customerId = $this->validateCustomer($merchantId, $data['customer_id'] ?? null);
+                $customerId = $this->validateCustomer($merchantId, $data['customer_id'] ?? null);
 
                 // 3. Jika checkout (completed), wajib memiliki shift kasir yang sedang terbuka (shared lock cegah race dengan close shift).
                 $shift = null;
@@ -294,194 +321,217 @@ class SalesTransactionService
                     $shift = $this->resolveOpenShift($merchantId, $branchId, $userId, (int) $data['cashier_shift_id']);
                 }
 
-            // 4. Resolusi konfigurasi cabang (Order Type, Service Charge, Queue Number, Dining Table) & kalkulasi item.
-            $branchPosConfig = $this->configResolver->resolveForBranch($branchId);
-            $defaultOrderTypeValue = ! empty($branchPosConfig['capabilities']['order_type'])
-                ? (string) (($branchPosConfig['enabled_order_types'][0] ?? null) ?: SalesOrderType::DineIn->value)
-                : SalesOrderType::Retail->value;
+                // 4. Resolusi konfigurasi cabang (Order Type, Service Charge, Queue Number, Dining Table) & kalkulasi item.
+                $branchPosConfig = $this->configResolver->resolveForBranch($branchId);
+                $defaultOrderTypeValue = ! empty($branchPosConfig['capabilities']['order_type'])
+                    ? (string) (($branchPosConfig['enabled_order_types'][0] ?? null) ?: SalesOrderType::DineIn->value)
+                    : SalesOrderType::Retail->value;
 
-            $orderType = SalesOrderType::tryFrom((string) ($data['order_type'] ?? ''))
-                ?? SalesOrderType::tryFrom($defaultOrderTypeValue)
-                ?? SalesOrderType::Retail;
+                $orderType = SalesOrderType::tryFrom((string) ($data['order_type'] ?? ''))
+                    ?? SalesOrderType::tryFrom($defaultOrderTypeValue)
+                    ?? SalesOrderType::Retail;
 
-            $diningTableId = null;
-            $guestCount = ! empty($data['guest_count']) ? max(1, (int) $data['guest_count']) : null;
-            if (
-                $orderType === SalesOrderType::DineIn
-                && ! empty($data['dining_table_id'])
-                && Schema::hasTable('dining_tables')
-            ) {
-                $candidateTableId = (int) $data['dining_table_id'];
-                $validTable = DB::table('dining_tables')
-                    ->where('id', $candidateTableId)
-                    ->where('merchant_id', $merchantId)
-                    ->where('branch_id', $branchId)
-                    ->where('is_active', true)
-                    ->whereNull('deleted_at')
-                    ->exists();
+                $diningTableId = null;
+                $guestCount = ! empty($data['guest_count']) ? max(1, (int) $data['guest_count']) : null;
+                if (
+                    $orderType === SalesOrderType::DineIn
+                    && ! empty($data['dining_table_id'])
+                    && Schema::hasTable('dining_tables')
+                ) {
+                    $candidateTableId = (int) $data['dining_table_id'];
+                    $validTable = DB::table('dining_tables')
+                        ->where('id', $candidateTableId)
+                        ->where('merchant_id', $merchantId)
+                        ->where('branch_id', $branchId)
+                        ->where('is_active', true)
+                        ->whereNull('deleted_at')
+                        ->exists();
 
-                if (! $validTable) {
-                    throw ValidationException::withMessages([
-                        'dining_table_id' => 'Meja tidak ditemukan atau tidak aktif pada cabang ini.',
-                    ]);
+                    if (! $validTable) {
+                        throw ValidationException::withMessages([
+                            'dining_table_id' => 'Meja tidak ditemukan atau tidak aktif pada cabang ini.',
+                        ]);
+                    }
+                    $diningTableId = $candidateTableId;
                 }
-                $diningTableId = $candidateTableId;
-            }
 
-            $serviceChargeRate = (! empty($branchPosConfig['capabilities']['service_charge']) && $orderType->appliesServiceCharge())
-                ? round(max(0.0, (float) ($branchPosConfig['service_charge_rate'] ?? 0)), 2)
-                : 0.0;
+                $serviceChargeRate = (! empty($branchPosConfig['capabilities']['service_charge']) && $orderType->appliesServiceCharge())
+                    ? round(max(0.0, (float) ($branchPosConfig['service_charge_rate'] ?? 0)), 2)
+                    : 0.0;
 
-            $priceListId = ! empty($data['price_list_id']) ? (int) $data['price_list_id'] : null;
-            if ($priceListId !== null && Schema::hasTable('price_lists')) {
-                $plValid = DB::table('price_lists')
-                    ->where('id', $priceListId)
-                    ->where('merchant_id', $merchantId)
-                    ->where('is_active', true)
-                    ->exists();
-                if (! $plValid) {
-                    throw ValidationException::withMessages([
-                        'price_list_id' => 'Daftar harga tidak valid atau tidak aktif.',
-                    ]);
-                }
-            }
-
-            $salesChannel = isset($data['sales_channel']) && trim((string) $data['sales_channel']) !== ''
-                ? trim((string) $data['sales_channel'])
-                : null;
-            $channelOrderRef = isset($data['channel_order_ref']) && trim((string) $data['channel_order_ref']) !== ''
-                ? trim((string) $data['channel_order_ref'])
-                : null;
-
-            $computed = $this->computeLinesAndTotals(
-                merchantId: $merchantId,
-                branchId: $branchId,
-                rawItems: $data['items'] ?? [],
-                orderDiscountType: (string) ($data['discount_type'] ?? SalesDiscountType::None->value),
-                orderDiscountValue: (float) ($data['discount_value'] ?? 0),
-                priceListId: $priceListId,
-                serviceChargeRate: $serviceChargeRate,
-                checkSoldOut: true,
-            );
-
-            // 5. Validasi pembayaran jika completed.
-            $paymentSummary = [
-                'paid_amount' => 0.0,
-                'change_amount' => 0.0,
-                'payments' => [],
-            ];
-
-            if ($targetStatus === SalesTransactionStatus::Completed) {
-                $paymentSummary = $this->validateAndComputePayments(
-                    payments: $data['payments'] ?? [],
-                    grandTotal: $computed['grand_total'],
-                );
-            }
-
-            // 6. Buat header transaksi.
-            $transactionNumber = $this->numberService->nextTransactionNumber();
-            $now = now();
-
-            $hasFnbColumns = Schema::hasColumn('sales_transactions', 'order_type');
-            $queueNumber = null;
-            if ($hasFnbColumns && ($orderType->isFnb() || ! empty($branchPosConfig['capabilities']['order_type']))) {
-                $queueNumber = $this->numberService->nextQueueNumber($branchId);
-            }
-
-            $txPayload = [
-                'merchant_id' => $merchantId,
-                'branch_id' => $branchId,
-                'warehouse_id' => $warehouseId,
-                'cashier_shift_id' => $shift?->id,
-                'customer_id' => $customerId,
-                'transaction_number' => $transactionNumber,
-                'idempotency_key' => $normalizedKey,
-                'status' => $targetStatus->value,
-                'subtotal' => $computed['subtotal'],
-                'discount_type' => $computed['order_discount_type'],
-                'discount_value' => $computed['order_discount_value'],
-                'discount_amount' => $computed['total_discount_amount'],
-                'tax_amount' => $computed['tax_amount'],
-                'grand_total' => $computed['grand_total'],
-                'paid_amount' => $paymentSummary['paid_amount'],
-                'change_amount' => $paymentSummary['change_amount'],
-                'total_cogs' => 0,
-                'hold_label' => $data['hold_label'] ?? null,
-                'notes' => $data['notes'] ?? null,
-                'sold_at' => $targetStatus === SalesTransactionStatus::Completed ? $now : null,
-                'created_by' => $userId,
-                'updated_by' => $userId,
-            ];
-
-            if ($hasFnbColumns) {
-                $txPayload['order_type'] = $orderType->value;
-                $txPayload['queue_number'] = $queueNumber;
-                $txPayload['service_charge_rate'] = $computed['service_charge_rate'];
-                $txPayload['service_charge_amount'] = $computed['service_charge_amount'];
-                if (Schema::hasColumn('sales_transactions', 'dining_table_id')) {
-                    $txPayload['dining_table_id'] = $diningTableId;
-                    $txPayload['guest_count'] = $guestCount;
-                }
-                if (Schema::hasColumn('sales_transactions', 'price_list_id')) {
-                    $txPayload['price_list_id'] = $priceListId;
-                    $txPayload['sales_channel'] = $salesChannel;
-                    if (Schema::hasColumn('sales_transactions', 'channel_order_ref')) {
-                        $txPayload['channel_order_ref'] = $channelOrderRef;
+                $priceListId = ! empty($data['price_list_id']) ? (int) $data['price_list_id'] : null;
+                if ($priceListId !== null && Schema::hasTable('price_lists')) {
+                    $plValid = DB::table('price_lists')
+                        ->where('id', $priceListId)
+                        ->where('merchant_id', $merchantId)
+                        ->where('is_active', true)
+                        ->exists();
+                    if (! $plValid) {
+                        throw ValidationException::withMessages([
+                            'price_list_id' => 'Daftar harga tidak valid atau tidak aktif.',
+                        ]);
                     }
                 }
-            }
 
-            $transaction = SalesTransaction::query()->create($txPayload);
+                $salesChannel = isset($data['sales_channel']) && trim((string) $data['sales_channel']) !== ''
+                    ? trim((string) $data['sales_channel'])
+                    : null;
+                $channelOrderRef = isset($data['channel_order_ref']) && trim((string) $data['channel_order_ref']) !== ''
+                    ? trim((string) $data['channel_order_ref'])
+                    : null;
 
-            // 7. Simpan item & lakukan mutasi stok (DEC-07: urutkan deterministik per product_variant_id ASC).
-            $totalCogs = $this->persistItemsAndDeductStock(
-                merchantId: $merchantId,
-                transaction: $transaction,
-                lines: $computed['lines'],
-                deductStock: $targetStatus === SalesTransactionStatus::Completed,
-                soldAt: $now,
-            );
+                $actingUser = Auth::guard('merchant')->user() ?? Auth::user();
 
-            if ($targetStatus === SalesTransactionStatus::Completed) {
-                $transaction->update(['total_cogs' => $totalCogs]);
+                $computed = $this->computeLinesAndTotals(
+                    merchantId: $merchantId,
+                    branchId: $branchId,
+                    rawItems: $data['items'] ?? [],
+                    orderDiscountType: (string) ($data['discount_type'] ?? SalesDiscountType::None->value),
+                    orderDiscountValue: (float) ($data['discount_value'] ?? 0),
+                    priceListId: $priceListId,
+                    serviceChargeRate: $serviceChargeRate,
+                    checkSoldOut: true,
+                    orderType: $orderType,
+                    orderDiscountId: ! empty($data['order_discount_id']) ? (int) $data['order_discount_id'] : null,
+                    discountPolicy: $branchPosConfig['discount_policy'] ?? [],
+                    discountReasonCodeId: ! empty($data['discount_reason_code_id']) ? (int) $data['discount_reason_code_id'] : null,
+                    discountReasonNote: $data['discount_reason_note'] ?? null,
+                    supervisorPin: $data['supervisor_pin'] ?? null,
+                    actingUser: $actingUser instanceof User ? $actingUser : null,
+                    enforceGuardrails: $targetStatus === SalesTransactionStatus::Completed,
+                    customerId: $customerId,
+                    voucherCode: isset($data['voucher_code']) ? (string) $data['voucher_code'] : null,
+                    enforceVoucher: $targetStatus === SalesTransactionStatus::Completed,
+                );
 
-                if (! empty($paymentSummary['payments'])) {
-                    $paymentRows = array_map(fn (array $payment) => [
-                        'merchant_id' => $merchantId,
-                        'sales_transaction_id' => $transaction->id,
-                        'payment_method' => $payment['payment_method'],
-                        'amount' => $payment['amount'],
-                        'reference_number' => $payment['reference_number'],
-                        'paid_at' => $now,
-                        'created_at' => $now,
-                        'updated_at' => $now,
-                    ], $paymentSummary['payments']);
+                // 5. Validasi pembayaran jika completed.
+                $paymentSummary = [
+                    'paid_amount' => 0.0,
+                    'change_amount' => 0.0,
+                    'payments' => [],
+                ];
 
-                    SalesPayment::query()->insert($paymentRows);
+                if ($targetStatus === SalesTransactionStatus::Completed) {
+                    $paymentSummary = $this->validateAndComputePayments(
+                        payments: $data['payments'] ?? [],
+                        grandTotal: $computed['grand_total'],
+                    );
                 }
 
-                // Pay-First Dine-in dengan Meja: tandai meja 'occupied' (Terisi - Lunas, active_transaction_id tetap null)
-                // agar tamu bisa Pindah Meja (sinkron KDS) atau Pesan Tambahan di meja yang sama.
-                if ($diningTableId !== null && Schema::hasTable('dining_tables')) {
-                    DB::table('dining_tables')
-                        ->where('id', $diningTableId)
-                        ->where('merchant_id', $merchantId)
-                        ->whereNull('active_transaction_id')
-                        ->update([
-                            'status' => 'occupied',
-                            'guest_count' => $guestCount ?? 1,
-                            'updated_at' => $now,
-                        ]);
+                // 6. Buat header transaksi.
+                $transactionNumber = $this->numberService->nextTransactionNumber();
+                $now = now();
+
+                $hasFnbColumns = Schema::hasColumn('sales_transactions', 'order_type');
+                $queueNumber = null;
+                if ($hasFnbColumns && ($orderType->isFnb() || ! empty($branchPosConfig['capabilities']['order_type']))) {
+                    $queueNumber = $this->numberService->nextQueueNumber($branchId);
                 }
-            }
 
-            $loaded = $this->loadFullRelations($transaction);
-            if ($targetStatus === SalesTransactionStatus::Completed && $orderType->isFnb()) {
-                app(KitchenDisplayService::class)->dispatchForTransaction($loaded, incremental: true);
-            }
+                $txPayload = [
+                    'merchant_id' => $merchantId,
+                    'branch_id' => $branchId,
+                    'warehouse_id' => $warehouseId,
+                    'cashier_shift_id' => $shift?->id,
+                    'customer_id' => $customerId,
+                    'transaction_number' => $transactionNumber,
+                    'idempotency_key' => $normalizedKey,
+                    'status' => $targetStatus->value,
+                    'subtotal' => $computed['subtotal'],
+                    'discount_type' => $computed['order_discount_type'],
+                    'discount_value' => $computed['order_discount_value'],
+                    'discount_amount' => $computed['total_discount_amount'],
+                    'tax_amount' => $computed['tax_amount'],
+                    'grand_total' => $computed['grand_total'],
+                    'paid_amount' => $paymentSummary['paid_amount'],
+                    'change_amount' => $paymentSummary['change_amount'],
+                    'total_cogs' => 0,
+                    'hold_label' => $data['hold_label'] ?? null,
+                    'notes' => $data['notes'] ?? null,
+                    'sold_at' => $targetStatus === SalesTransactionStatus::Completed ? $now : null,
+                    'created_by' => $userId,
+                    'updated_by' => $userId,
+                ];
 
-            return $loaded;
-        });
+                if ($hasFnbColumns) {
+                    $txPayload['order_type'] = $orderType->value;
+                    $txPayload['queue_number'] = $queueNumber;
+                    $txPayload['service_charge_rate'] = $computed['service_charge_rate'];
+                    $txPayload['service_charge_amount'] = $computed['service_charge_amount'];
+                    if (Schema::hasColumn('sales_transactions', 'dining_table_id')) {
+                        $txPayload['dining_table_id'] = $diningTableId;
+                        $txPayload['guest_count'] = $guestCount;
+                    }
+                    if (Schema::hasColumn('sales_transactions', 'price_list_id')) {
+                        $txPayload['price_list_id'] = $priceListId;
+                        $txPayload['sales_channel'] = $salesChannel;
+                        if (Schema::hasColumn('sales_transactions', 'channel_order_ref')) {
+                            $txPayload['channel_order_ref'] = $channelOrderRef;
+                        }
+                    }
+                }
+
+                $transaction = SalesTransaction::query()->create($txPayload);
+
+                // 7. Simpan item & lakukan mutasi stok (DEC-07: urutkan deterministik per product_variant_id ASC).
+                $itemIdByLineIndex = [];
+                $totalCogs = $this->persistItemsAndDeductStock(
+                    merchantId: $merchantId,
+                    transaction: $transaction,
+                    lines: $computed['lines'],
+                    deductStock: $targetStatus === SalesTransactionStatus::Completed,
+                    soldAt: $now,
+                    appliedDiscounts: $computed['applied_discounts'] ?? [],
+                    itemIdByLineIndex: $itemIdByLineIndex,
+                );
+
+                $this->persistAppliedDiscounts(
+                    merchantId: $merchantId,
+                    transaction: $transaction,
+                    appliedDiscounts: $computed['applied_discounts'] ?? [],
+                    itemIdByLineIndex: $itemIdByLineIndex,
+                    now: $now,
+                );
+
+                if ($targetStatus === SalesTransactionStatus::Completed) {
+                    $this->reservePromotionQuotas($merchantId, $computed['applied_promotion_ids'] ?? []);
+                    $this->reserveVoucherRedemption(
+                        merchantId: $merchantId,
+                        transactionId: (int) $transaction->id,
+                        customerId: $customerId,
+                        appliedVoucher: $computed['applied_voucher'] ?? null,
+                        now: $now,
+                    );
+                    $transaction->update(['total_cogs' => $totalCogs]);
+
+                    if (! empty($paymentSummary['payments'])) {
+                        SalesPayment::query()->insert(
+                            $this->buildSalesPaymentRows($merchantId, (int) $transaction->id, $paymentSummary['payments'], $now)
+                        );
+                    }
+
+                    // Pay-First Dine-in dengan Meja: tandai meja 'occupied' (Terisi - Lunas, active_transaction_id tetap null)
+                    // agar tamu bisa Pindah Meja (sinkron KDS) atau Pesan Tambahan di meja yang sama.
+                    if ($diningTableId !== null && Schema::hasTable('dining_tables')) {
+                        DB::table('dining_tables')
+                            ->where('id', $diningTableId)
+                            ->where('merchant_id', $merchantId)
+                            ->whereNull('active_transaction_id')
+                            ->update([
+                                'status' => 'occupied',
+                                'guest_count' => $guestCount ?? 1,
+                                'updated_at' => $now,
+                            ]);
+                    }
+                }
+
+                $loaded = $this->loadFullRelations($transaction);
+                if ($targetStatus === SalesTransactionStatus::Completed && $orderType->isFnb()) {
+                    app(KitchenDisplayService::class)->dispatchForTransaction($loaded, incremental: true);
+                }
+
+                return $loaded;
+            });
         } catch (UniqueConstraintViolationException $e) {
             if ($normalizedKey !== null) {
                 $existing = SalesTransaction::query()
@@ -532,27 +582,62 @@ class SalesTransactionService
                 ? round(max(0.0, (float) ($branchPosConfig['service_charge_rate'] ?? 0)), 2)
                 : 0.0;
 
+            $priceListId = array_key_exists('price_list_id', $data)
+                ? (! empty($data['price_list_id']) ? (int) $data['price_list_id'] : null)
+                : ($transaction->price_list_id ? (int) $transaction->price_list_id : null);
+            $this->assertValidPriceList($merchantId, $priceListId);
+
+            $actingUser = Auth::guard('merchant')->user() ?? Auth::user();
+
             $computed = $this->computeLinesAndTotals(
                 merchantId: $merchantId,
                 branchId: $branchId,
                 rawItems: $data['items'] ?? [],
                 orderDiscountType: (string) ($data['discount_type'] ?? $transaction->discount_type->value),
                 orderDiscountValue: (float) ($data['discount_value'] ?? $transaction->discount_value),
-                priceListId: ! empty($data['price_list_id']) ? (int) $data['price_list_id'] : null,
+                priceListId: $priceListId,
                 serviceChargeRate: $serviceChargeRate,
+                orderType: $orderType,
+                orderDiscountId: ! empty($data['order_discount_id']) ? (int) $data['order_discount_id'] : null,
+                discountPolicy: $branchPosConfig['discount_policy'] ?? [],
+                discountReasonCodeId: ! empty($data['discount_reason_code_id']) ? (int) $data['discount_reason_code_id'] : null,
+                discountReasonNote: $data['discount_reason_note'] ?? null,
+                supervisorPin: $data['supervisor_pin'] ?? null,
+                actingUser: $actingUser instanceof User ? $actingUser : null,
+                enforceGuardrails: false,
+                customerId: $customerId,
             );
+
+            if (Schema::hasTable('sales_transaction_discounts')) {
+                SalesTransactionDiscount::query()
+                    ->where('merchant_id', $merchantId)
+                    ->where('sales_transaction_id', $transaction->id)
+                    ->delete();
+            }
 
             SalesTransactionItem::query()
                 ->where('merchant_id', $merchantId)
                 ->where('sales_transaction_id', $transaction->id)
                 ->delete();
 
+            $now = now();
+            $itemIdByLineIndex = [];
             $this->persistItemsAndDeductStock(
                 merchantId: $merchantId,
                 transaction: $transaction,
                 lines: $computed['lines'],
                 deductStock: false,
-                soldAt: now(),
+                soldAt: $now,
+                appliedDiscounts: $computed['applied_discounts'] ?? [],
+                itemIdByLineIndex: $itemIdByLineIndex,
+            );
+
+            $this->persistAppliedDiscounts(
+                merchantId: $merchantId,
+                transaction: $transaction,
+                appliedDiscounts: $computed['applied_discounts'] ?? [],
+                itemIdByLineIndex: $itemIdByLineIndex,
+                now: $now,
             );
 
             $updatePayload = [
@@ -571,6 +656,9 @@ class SalesTransactionService
                 $updatePayload['order_type'] = $orderType->value;
                 $updatePayload['service_charge_rate'] = $computed['service_charge_rate'];
                 $updatePayload['service_charge_amount'] = $computed['service_charge_amount'];
+                if (Schema::hasColumn('sales_transactions', 'price_list_id')) {
+                    $updatePayload['price_list_id'] = $priceListId;
+                }
                 if (Schema::hasColumn('sales_transactions', 'dining_table_id')) {
                     if (array_key_exists('dining_table_id', $data)) {
                         $updatePayload['dining_table_id'] = ! empty($data['dining_table_id']) ? (int) $data['dining_table_id'] : null;
@@ -603,162 +691,215 @@ class SalesTransactionService
 
         try {
             return DB::transaction(function () use ($merchantId, $id, $data, $normalizedKey, $userId) {
-            if ($normalizedKey !== null) {
-                $existing = SalesTransaction::query()
-                    ->where('merchant_id', $merchantId)
-                    ->where('idempotency_key', $normalizedKey)
-                    ->first();
+                if ($normalizedKey !== null) {
+                    $existing = SalesTransaction::query()
+                        ->where('merchant_id', $merchantId)
+                        ->where('idempotency_key', $normalizedKey)
+                        ->first();
 
-                if ($existing) {
-                    return $this->loadFullRelations($existing);
+                    if ($existing) {
+                        return $this->loadFullRelations($existing);
+                    }
                 }
-            }
 
-            $itemRelation = Schema::hasTable('sales_transaction_item_modifiers') ? 'items.modifiers' : 'items';
-
-            $transaction = SalesTransaction::query()
-                ->where('merchant_id', $merchantId)
-                ->with($itemRelation)
-                ->lockForUpdate()
-                ->findOrFail($id);
-
-            if ($transaction->status !== SalesTransactionStatus::Held) {
-                throw ValidationException::withMessages([
-                    'status' => 'Hanya transaksi berstatus ditahan (held) yang dapat dilanjutkan ke pembayaran.',
-                ]);
-            }
-
-            $branchId = (int) $transaction->branch_id;
-            $shift = $this->resolveOpenShift($merchantId, $branchId, $userId, $data['cashier_shift_id'] ?? $transaction->cashier_shift_id, lockShare: true);
-
-            $customerId = array_key_exists('customer_id', $data)
-                ? $this->validateCustomer($merchantId, $data['customer_id'])
-                : $transaction->customer_id;
-
-            // Jika item dikirim ulang pada payload, hitung ulang; jika tidak, pakai item yang sudah tersimpan.
-            $rawItems = ! empty($data['items'])
-                ? $data['items']
-                : $transaction->items->map(fn (SalesTransactionItem $item) => [
-                    'product_variant_unit_id' => (int) $item->product_variant_unit_id,
-                    'quantity' => (float) $item->quantity,
-                    'unit_price' => (float) $item->unit_price,
-                    'discount_type' => $item->discount_type->value,
-                    'discount_value' => (float) $item->discount_value,
-                    'notes' => $item->notes,
-                    'modifiers' => $item->relationLoaded('modifiers')
-                        ? $item->modifiers
-                            ->filter(fn ($m) => $m->modifier_option_id !== null)
-                            ->map(fn ($m) => [
-                                'modifier_option_id' => (int) $m->modifier_option_id,
-                                'quantity' => (int) $m->quantity,
-                            ])->values()->all()
-                        : [],
-                ])->all();
-
-            $branchPosConfig = $this->configResolver->resolveForBranch($branchId);
-            $orderType = SalesOrderType::tryFrom((string) ($data['order_type'] ?? ''))
-                ?? ($transaction->order_type instanceof SalesOrderType ? $transaction->order_type : SalesOrderType::Retail);
-            $serviceChargeRate = (! empty($branchPosConfig['capabilities']['service_charge']) && $orderType->appliesServiceCharge())
-                ? round(max(0.0, (float) ($branchPosConfig['service_charge_rate'] ?? 0)), 2)
-                : 0.0;
-
-            $computed = $this->computeLinesAndTotals(
-                merchantId: $merchantId,
-                branchId: $branchId,
-                rawItems: $rawItems,
-                orderDiscountType: (string) ($data['discount_type'] ?? $transaction->discount_type->value),
-                orderDiscountValue: (float) ($data['discount_value'] ?? $transaction->discount_value),
-                priceListId: ! empty($data['price_list_id']) ? (int) $data['price_list_id'] : null,
-                serviceChargeRate: $serviceChargeRate,
-            );
-
-            $paymentSummary = $this->validateAndComputePayments(
-                payments: $data['payments'] ?? [],
-                grandTotal: $computed['grand_total'],
-            );
-
-            $now = now();
-
-            // Hapus item lama sebelum menyimpan item final dan memotong stok.
-            SalesTransactionItem::query()
-                ->where('merchant_id', $merchantId)
-                ->where('sales_transaction_id', $transaction->id)
-                ->delete();
-
-            $totalCogs = $this->persistItemsAndDeductStock(
-                merchantId: $merchantId,
-                transaction: $transaction,
-                lines: $computed['lines'],
-                deductStock: true,
-                soldAt: $now,
-            );
-
-            $updatePayload = [
-                'cashier_shift_id' => $shift->id,
-                'customer_id' => $customerId,
-                'idempotency_key' => $normalizedKey ?? $transaction->idempotency_key,
-                'status' => SalesTransactionStatus::Completed->value,
-                'subtotal' => $computed['subtotal'],
-                'discount_type' => $computed['order_discount_type'],
-                'discount_value' => $computed['order_discount_value'],
-                'discount_amount' => $computed['total_discount_amount'],
-                'tax_amount' => $computed['tax_amount'],
-                'grand_total' => $computed['grand_total'],
-                'paid_amount' => $paymentSummary['paid_amount'],
-                'change_amount' => $paymentSummary['change_amount'],
-                'total_cogs' => $totalCogs,
-                'notes' => array_key_exists('notes', $data) ? $data['notes'] : $transaction->notes,
-                'sold_at' => $now,
-                'updated_by' => $userId,
-            ];
-
-            if (Schema::hasColumn('sales_transactions', 'order_type')) {
-                $updatePayload['order_type'] = $orderType->value;
-                $updatePayload['service_charge_rate'] = $computed['service_charge_rate'];
-                $updatePayload['service_charge_amount'] = $computed['service_charge_amount'];
-                if ($transaction->queue_number === null && ($orderType->isFnb() || ! empty($branchPosConfig['capabilities']['order_type']))) {
-                    $updatePayload['queue_number'] = $this->numberService->nextQueueNumber($branchId);
+                $itemRelations = ['items'];
+                if (Schema::hasTable('sales_transaction_item_modifiers')) {
+                    $itemRelations[] = 'items.modifiers';
                 }
-            }
+                if (Schema::hasTable('sales_transaction_item_components')) {
+                    $itemRelations[] = 'items.components';
+                }
 
-            $transaction->update($updatePayload);
-
-            if (! empty($paymentSummary['payments'])) {
-                $paymentRows = array_map(fn (array $payment) => [
-                    'merchant_id' => $merchantId,
-                    'sales_transaction_id' => $transaction->id,
-                    'payment_method' => $payment['payment_method'],
-                    'amount' => $payment['amount'],
-                    'reference_number' => $payment['reference_number'],
-                    'paid_at' => $now,
-                    'created_at' => $now,
-                    'updated_at' => $now,
-                ], $paymentSummary['payments']);
-
-                SalesPayment::query()->insert($paymentRows);
-            }
-
-            // Bebaskan meja secara otomatis jika transaksi ini adalah Open Bill milik suatu meja.
-            if (Schema::hasTable('dining_tables')) {
-                $nextTableStatus = ! empty($branchPosConfig['auto_cleaning_after_payment']) ? 'cleaning' : 'available';
-                DB::table('dining_tables')
+                $transaction = SalesTransaction::query()
                     ->where('merchant_id', $merchantId)
-                    ->where('active_transaction_id', $transaction->id)
-                    ->update([
-                        'status' => $nextTableStatus,
-                        'active_transaction_id' => null,
-                        'guest_count' => null,
-                        'updated_at' => $now,
+                    ->with($itemRelations)
+                    ->lockForUpdate()
+                    ->findOrFail($id);
+
+                if ($transaction->status !== SalesTransactionStatus::Held) {
+                    throw ValidationException::withMessages([
+                        'status' => 'Hanya transaksi berstatus ditahan (held) yang dapat dilanjutkan ke pembayaran.',
                     ]);
-            }
+                }
 
-            $loaded = $this->loadFullRelations($transaction);
-            if ($orderType->isFnb()) {
-                app(KitchenDisplayService::class)->dispatchForTransaction($loaded, incremental: true);
-            }
+                $branchId = (int) $transaction->branch_id;
+                $shift = $this->resolveOpenShift($merchantId, $branchId, $userId, $data['cashier_shift_id'] ?? $transaction->cashier_shift_id, lockShare: true);
 
-            return $loaded;
-        });
+                $customerId = array_key_exists('customer_id', $data)
+                    ? $this->validateCustomer($merchantId, $data['customer_id'])
+                    : $transaction->customer_id;
+
+                // Jika item dikirim ulang pada payload, hitung ulang; jika tidak, pakai item yang sudah tersimpan.
+                $rawItems = ! empty($data['items'])
+                    ? $data['items']
+                    : $transaction->items->map(fn (SalesTransactionItem $item) => [
+                        'product_variant_unit_id' => (int) $item->product_variant_unit_id,
+                        'quantity' => (float) $item->quantity,
+                        'unit_price' => (float) $item->unit_price,
+                        'discount_type' => $item->discount_type->value,
+                        'discount_value' => (float) $item->discount_value,
+                        'notes' => $item->notes,
+                        'modifiers' => $item->relationLoaded('modifiers')
+                            ? $item->modifiers
+                                ->filter(fn ($m) => $m->modifier_option_id !== null)
+                                ->map(fn ($m) => [
+                                    'modifier_option_id' => (int) $m->modifier_option_id,
+                                    'quantity' => (int) $m->quantity,
+                                ])->values()->all()
+                            : [],
+                        'bundle_selections' => $item->relationLoaded('components')
+                            ? $item->components
+                                ->filter(fn ($c) => $c->product_bundle_group_id !== null && $c->product_bundle_item_id !== null)
+                                ->map(fn ($c) => [
+                                    'product_bundle_group_id' => (int) $c->product_bundle_group_id,
+                                    'product_bundle_item_id' => (int) $c->product_bundle_item_id,
+                                ])->values()->all()
+                            : [],
+                    ])->all();
+
+                $branchPosConfig = $this->configResolver->resolveForBranch($branchId);
+                $orderType = SalesOrderType::tryFrom((string) ($data['order_type'] ?? ''))
+                    ?? ($transaction->order_type instanceof SalesOrderType ? $transaction->order_type : SalesOrderType::Retail);
+                $serviceChargeRate = (! empty($branchPosConfig['capabilities']['service_charge']) && $orderType->appliesServiceCharge())
+                    ? round(max(0.0, (float) ($branchPosConfig['service_charge_rate'] ?? 0)), 2)
+                    : 0.0;
+
+                $priceListId = array_key_exists('price_list_id', $data)
+                    ? (! empty($data['price_list_id']) ? (int) $data['price_list_id'] : null)
+                    : ($transaction->price_list_id ? (int) $transaction->price_list_id : null);
+                $this->assertValidPriceList($merchantId, $priceListId);
+
+                $actingUser = Auth::guard('merchant')->user() ?? Auth::user();
+
+                $computed = $this->computeLinesAndTotals(
+                    merchantId: $merchantId,
+                    branchId: $branchId,
+                    rawItems: $rawItems,
+                    orderDiscountType: (string) ($data['discount_type'] ?? $transaction->discount_type->value),
+                    orderDiscountValue: (float) ($data['discount_value'] ?? $transaction->discount_value),
+                    priceListId: $priceListId,
+                    serviceChargeRate: $serviceChargeRate,
+                    orderType: $orderType,
+                    orderDiscountId: ! empty($data['order_discount_id']) ? (int) $data['order_discount_id'] : null,
+                    discountPolicy: $branchPosConfig['discount_policy'] ?? [],
+                    discountReasonCodeId: ! empty($data['discount_reason_code_id']) ? (int) $data['discount_reason_code_id'] : null,
+                    discountReasonNote: $data['discount_reason_note'] ?? null,
+                    supervisorPin: $data['supervisor_pin'] ?? null,
+                    actingUser: $actingUser instanceof User ? $actingUser : null,
+                    enforceGuardrails: true,
+                    customerId: $customerId,
+                    voucherCode: isset($data['voucher_code']) ? (string) $data['voucher_code'] : null,
+                    enforceVoucher: true,
+                );
+
+                $paymentSummary = $this->validateAndComputePayments(
+                    payments: $data['payments'] ?? [],
+                    grandTotal: $computed['grand_total'],
+                );
+
+                $now = now();
+
+                if (Schema::hasTable('sales_transaction_discounts')) {
+                    SalesTransactionDiscount::query()
+                        ->where('merchant_id', $merchantId)
+                        ->where('sales_transaction_id', $transaction->id)
+                        ->delete();
+                }
+
+                // Hapus item lama sebelum menyimpan item final dan memotong stok.
+                SalesTransactionItem::query()
+                    ->where('merchant_id', $merchantId)
+                    ->where('sales_transaction_id', $transaction->id)
+                    ->delete();
+
+                $itemIdByLineIndex = [];
+                $totalCogs = $this->persistItemsAndDeductStock(
+                    merchantId: $merchantId,
+                    transaction: $transaction,
+                    lines: $computed['lines'],
+                    deductStock: true,
+                    soldAt: $now,
+                    appliedDiscounts: $computed['applied_discounts'] ?? [],
+                    itemIdByLineIndex: $itemIdByLineIndex,
+                );
+
+                $this->persistAppliedDiscounts(
+                    merchantId: $merchantId,
+                    transaction: $transaction,
+                    appliedDiscounts: $computed['applied_discounts'] ?? [],
+                    itemIdByLineIndex: $itemIdByLineIndex,
+                    now: $now,
+                );
+
+                $this->reservePromotionQuotas($merchantId, $computed['applied_promotion_ids'] ?? []);
+                $this->reserveVoucherRedemption(
+                    merchantId: $merchantId,
+                    transactionId: (int) $transaction->id,
+                    customerId: $customerId,
+                    appliedVoucher: $computed['applied_voucher'] ?? null,
+                    now: $now,
+                );
+
+                $updatePayload = [
+                    'cashier_shift_id' => $shift->id,
+                    'customer_id' => $customerId,
+                    'idempotency_key' => $normalizedKey ?? $transaction->idempotency_key,
+                    'status' => SalesTransactionStatus::Completed->value,
+                    'subtotal' => $computed['subtotal'],
+                    'discount_type' => $computed['order_discount_type'],
+                    'discount_value' => $computed['order_discount_value'],
+                    'discount_amount' => $computed['total_discount_amount'],
+                    'tax_amount' => $computed['tax_amount'],
+                    'grand_total' => $computed['grand_total'],
+                    'paid_amount' => $paymentSummary['paid_amount'],
+                    'change_amount' => $paymentSummary['change_amount'],
+                    'total_cogs' => $totalCogs,
+                    'notes' => array_key_exists('notes', $data) ? $data['notes'] : $transaction->notes,
+                    'sold_at' => $now,
+                    'updated_by' => $userId,
+                ];
+
+                if (Schema::hasColumn('sales_transactions', 'order_type')) {
+                    $updatePayload['order_type'] = $orderType->value;
+                    $updatePayload['service_charge_rate'] = $computed['service_charge_rate'];
+                    $updatePayload['service_charge_amount'] = $computed['service_charge_amount'];
+                    if (Schema::hasColumn('sales_transactions', 'price_list_id')) {
+                        $updatePayload['price_list_id'] = $priceListId;
+                    }
+                    if ($transaction->queue_number === null && ($orderType->isFnb() || ! empty($branchPosConfig['capabilities']['order_type']))) {
+                        $updatePayload['queue_number'] = $this->numberService->nextQueueNumber($branchId);
+                    }
+                }
+
+                $transaction->update($updatePayload);
+
+                if (! empty($paymentSummary['payments'])) {
+                    SalesPayment::query()->insert(
+                        $this->buildSalesPaymentRows($merchantId, (int) $transaction->id, $paymentSummary['payments'], $now)
+                    );
+                }
+
+                // Bebaskan meja secara otomatis jika transaksi ini adalah Open Bill milik suatu meja.
+                if (Schema::hasTable('dining_tables')) {
+                    $nextTableStatus = ! empty($branchPosConfig['auto_cleaning_after_payment']) ? 'cleaning' : 'available';
+                    DB::table('dining_tables')
+                        ->where('merchant_id', $merchantId)
+                        ->where('active_transaction_id', $transaction->id)
+                        ->update([
+                            'status' => $nextTableStatus,
+                            'active_transaction_id' => null,
+                            'guest_count' => null,
+                            'updated_at' => $now,
+                        ]);
+                }
+
+                $loaded = $this->loadFullRelations($transaction);
+                if ($orderType->isFnb()) {
+                    app(KitchenDisplayService::class)->dispatchForTransaction($loaded, incremental: true);
+                }
+
+                return $loaded;
+            });
         } catch (UniqueConstraintViolationException $e) {
             if ($normalizedKey !== null) {
                 $existing = SalesTransaction::query()
@@ -851,39 +992,29 @@ class SalesTransactionService
 
             $now = now();
 
-            // DEC-07: Urutkan deterministik sebelum memutasi warehouse_stocks untuk mencegah deadlock.
-            $sortedItems = $transaction->items
-                ->sortBy([
-                    ['product_variant_id', 'asc'],
-                    ['id', 'asc'],
-                ])
-                ->values();
+            // DEC-07 & DEC-08: Pulihkan seluruh mutasi SalesOut aktual transaksi (mencakup produk reguler & komponen paket/combo)
+            // secara deterministik berdasarkan product_variant_id ASC, id ASC dengan HPP aslinya.
+            $salesOutMutations = DB::table('stock_mutations')
+                ->where('merchant_id', $merchantId)
+                ->where('reference_type', 'sales_transaction')
+                ->where('reference_id', (int) $transaction->id)
+                ->where('mutation_type', MutationType::SalesOut->value)
+                ->orderBy('product_variant_id')
+                ->orderBy('id')
+                ->get(['warehouse_id', 'product_variant_id', 'quantity', 'unit_cost']);
 
-            foreach ($sortedItems as $item) {
-                $trackStock = $item->product ? (bool) $item->product->track_stock : true;
-                if (! $trackStock) {
-                    continue;
-                }
-
-                // Jika item ini sebelumnya dipotong lewat BOM/Resep (bukan SalesOut), lewati SalesVoid produk jadi.
-                $hadDirectSalesOut = DB::table('stock_mutations')
-                    ->where('merchant_id', $merchantId)
-                    ->where('reference_type', 'sales_transaction')
-                    ->where('reference_id', (int) $transaction->id)
-                    ->where('product_variant_id', (int) $item->product_variant_id)
-                    ->where('mutation_type', MutationType::SalesOut->value)
-                    ->exists();
-
-                if (! $hadDirectSalesOut) {
+            foreach ($salesOutMutations as $sm) {
+                $restoreQty = round(abs((float) $sm->quantity), 4);
+                if ($restoreQty <= 0) {
                     continue;
                 }
 
                 $this->stockService->recordMutation(
-                    warehouseId: (int) $transaction->warehouse_id,
-                    productVariantId: (int) $item->product_variant_id,
-                    baseQuantity: (float) $item->base_quantity,
+                    warehouseId: (int) $sm->warehouse_id,
+                    productVariantId: (int) $sm->product_variant_id,
+                    baseQuantity: $restoreQty,
                     mutationType: MutationType::SalesVoid->value,
-                    incomingUnitCost: (float) $item->unit_cost,
+                    incomingUnitCost: (float) $sm->unit_cost,
                     referenceType: 'sales_transaction',
                     referenceId: (int) $transaction->id,
                     referenceNumber: $transaction->transaction_number,
@@ -928,6 +1059,9 @@ class SalesTransactionService
                 'void_reason' => trim($reason),
                 'updated_by' => $userId,
             ]);
+
+            $this->restorePromotionQuotas($merchantId, (int) $transaction->id);
+            $this->restoreVoucherRedemptions($merchantId, (int) $transaction->id);
 
             app(KitchenDisplayService::class)->voidTicketsForTransaction($transaction->id);
 
@@ -1006,349 +1140,41 @@ class SalesTransactionService
         ?int $priceListId,
         float $serviceChargeRate = 0.0,
         bool $checkSoldOut = false,
+        ?SalesOrderType $orderType = null,
+        ?int $orderDiscountId = null,
+        array $discountPolicy = [],
+        ?int $discountReasonCodeId = null,
+        ?string $discountReasonNote = null,
+        ?string $supervisorPin = null,
+        ?User $actingUser = null,
+        bool $enforceGuardrails = false,
+        ?int $customerId = null,
+        ?string $voucherCode = null,
+        bool $enforceVoucher = false,
     ): array {
-        if (empty($rawItems)) {
-            throw ValidationException::withMessages([
-                'items' => 'Minimal harus ada satu item produk dalam transaksi.',
-            ]);
-        }
+        $pipeline = $this->pricingPipeline ?? app(PricingPipelineService::class);
 
-        $unitIds = collect($rawItems)->pluck('product_variant_unit_id')->map(fn ($id) => (int) $id)->unique()->all();
-
-        $variantUnits = ProductVariantUnit::query()
-            ->where('merchant_id', $merchantId)
-            ->where('is_active', true)
-            ->whereIn('id', $unitIds)
-            ->with([
-                'unit:id,name,code',
-                'variant:id,product_id,name,sku,is_active',
-                'variant.product:id,name,track_stock,can_be_sold,is_taxable,tax_rate,is_active',
-            ])
-            ->get()
-            ->keyBy('id');
-
-        $variantIds = $variantUnits
-            ->map(fn (ProductVariantUnit $vu) => (int) $vu->product_variant_id)
-            ->unique()
-            ->values()
-            ->all();
-
-        if ($checkSoldOut && ! empty($variantIds) && Schema::hasTable('branch_sold_out_items')) {
-            $today = now()->toDateString();
-            $soldOutVariantIds = DB::table('branch_sold_out_items')
-                ->where('merchant_id', $merchantId)
-                ->where('branch_id', $branchId)
-                ->whereIn('product_variant_id', $variantIds)
-                ->where(function ($q) use ($today) {
-                    $q->whereNull('sold_out_date')
-                        ->orWhere('sold_out_date', '>=', $today);
-                })
-                ->pluck('product_variant_id')
-                ->map(fn ($id) => (int) $id)
-                ->all();
-
-            if (! empty($soldOutVariantIds)) {
-                $firstBlocked = $variantUnits->first(
-                    fn (ProductVariantUnit $vu) => in_array((int) $vu->product_variant_id, $soldOutVariantIds, true),
-                );
-                $blockedName = $firstBlocked?->variant?->product?->name ?? 'Produk';
-                throw ValidationException::withMessages([
-                    'items' => "Menu \"{$blockedName}\" sedang ditandai Habis Hari Ini (86) pada cabang ini.",
-                ]);
-            }
-        }
-
-        $assignedVariantIds = empty($variantIds)
-            ? []
-            : DB::table('branch_active_products')
-                ->where('merchant_id', $merchantId)
-                ->where('branch_id', $branchId)
-                ->whereIn('product_variant_id', $variantIds)
-                ->pluck('product_variant_id')
-                ->map(fn ($id) => (int) $id)
-                ->flip()
-                ->all();
-
-        $validatedRows = [];
-        $priceLines = [];
-
-        foreach ($rawItems as $index => $row) {
-            $unitId = (int) ($row['product_variant_unit_id'] ?? 0);
-            /** @var ProductVariantUnit|null $vu */
-            $vu = $variantUnits->get($unitId);
-
-            if (! $vu || ! $vu->variant || ! $vu->variant->is_active || ! $vu->variant->product || ! $vu->variant->product->is_active) {
-                throw ValidationException::withMessages([
-                    "items.{$index}.product_variant_unit_id" => 'Produk atau satuan jual tidak ditemukan atau tidak aktif.',
-                ]);
-            }
-
-            if (! $vu->variant->product->can_be_sold) {
-                throw ValidationException::withMessages([
-                    "items.{$index}.product_variant_unit_id" => "Produk '{$vu->variant->product->name}' tidak diaktifkan untuk dijual.",
-                ]);
-            }
-
-            if (! array_key_exists((int) $vu->product_variant_id, $assignedVariantIds)) {
-                throw ValidationException::withMessages([
-                    "items.{$index}.product_variant_unit_id" => "Produk '{$vu->variant->product->name}' tidak tersedia untuk dijual pada cabang ini.",
-                ]);
-            }
-
-            $quantity = round((float) ($row['quantity'] ?? 0), 4);
-            if ($quantity <= 0) {
-                throw ValidationException::withMessages([
-                    "items.{$index}.quantity" => 'Kuantitas item harus lebih dari nol.',
-                ]);
-            }
-
-            $validatedRows[$index] = [
-                'row' => $row,
-                'vu' => $vu,
-                'quantity' => $quantity,
-            ];
-            $priceLines[$index] = [
-                'unit' => $vu,
-                'quantity' => $quantity,
-            ];
-        }
-
-        // Batch-resolve seluruh harga item dalam 1 query product_prices (menghilangkan N+1 pada checkout).
-        $resolvedPrices = $this->priceResolver->resolveManyForLines(
-            lines: $priceLines,
-            priceListId: $priceListId,
-            branchId: $branchId,
-            skipScopeValidation: $priceListId === null,
-        );
-
-        // Batch-load modifier options & product modifier group rules (ZERO N+1 queries).
-        $productIds = collect($validatedRows)
-            ->map(fn (array $entry) => (int) $entry['vu']->variant->product_id)
-            ->unique()
-            ->values()
-            ->all();
-
-        $allModifierOptionIds = collect($validatedRows)
-            ->flatMap(fn (array $entry) => collect($entry['row']['modifiers'] ?? [])->pluck('modifier_option_id'))
-            ->map(fn ($id) => (int) $id)
-            ->filter(fn (int $id) => $id > 0)
-            ->unique()
-            ->values()
-            ->all();
-
-        $modifierOptionsById = collect();
-        $productModifierRules = [];
-
-        if (Schema::hasTable('modifier_options') && Schema::hasTable('modifier_groups') && Schema::hasTable('product_modifier_groups')) {
-            if (! empty($allModifierOptionIds)) {
-                $modifierOptionsById = ModifierOption::query()
-                    ->where('merchant_id', $merchantId)
-                    ->where('is_active', true)
-                    ->whereIn('id', $allModifierOptionIds)
-                    ->with(['group:id,name,selection_type,is_required,min_select,max_select,is_active'])
-                    ->get()
-                    ->keyBy('id');
-            }
-
-            if (! empty($productIds)) {
-                $groupLinks = DB::table('product_modifier_groups')
-                    ->join('modifier_groups', 'modifier_groups.id', '=', 'product_modifier_groups.modifier_group_id')
-                    ->where('product_modifier_groups.merchant_id', $merchantId)
-                    ->whereIn('product_modifier_groups.product_id', $productIds)
-                    ->where('modifier_groups.merchant_id', $merchantId)
-                    ->where('modifier_groups.is_active', true)
-                    ->whereNull('modifier_groups.deleted_at')
-                    ->get([
-                        'product_modifier_groups.product_id',
-                        'modifier_groups.id as group_id',
-                        'modifier_groups.name',
-                        'modifier_groups.selection_type',
-                        'modifier_groups.is_required',
-                        'modifier_groups.min_select',
-                        'modifier_groups.max_select',
-                    ]);
-
-                foreach ($groupLinks as $link) {
-                    $productModifierRules[(int) $link->product_id][(int) $link->group_id] = $link;
-                }
-            }
-        }
-
-        $lines = [];
-        $subtotalSum = 0.0;
-        $itemDiscountSum = 0.0;
-        $taxSum = 0.0;
-        $maxTaxRate = 0.0;
-
-        foreach ($validatedRows as $index => $entry) {
-            $row = $entry['row'];
-            /** @var ProductVariantUnit $vu */
-            $vu = $entry['vu'];
-            $quantity = $entry['quantity'];
-
-            $conversion = (float) $vu->conversion_value;
-            $baseQuantity = round($quantity * $conversion, 4);
-
-            // Selalu resolve harga jual murni dari server (PriceResolverService) agar tidak dapat dimanipulasi dari client.
-            $resolved = $resolvedPrices[$index] ?? ['price' => (float) $vu->default_price];
-            $unitPrice = round((float) $resolved['price'], 2);
-
-            $product = $vu->variant->product;
-            $productId = (int) $product->id;
-            $allowedGroups = $productModifierRules[$productId] ?? [];
-            $selectedModifiers = [];
-            $selectedCountByGroup = [];
-            $modifiersUnitTotal = 0.0;
-
-            foreach (($row['modifiers'] ?? []) as $modIndex => $modRow) {
-                $optionId = (int) ($modRow['modifier_option_id'] ?? 0);
-                /** @var ModifierOption|null $option */
-                $option = $modifierOptionsById->get($optionId);
-                if (! $option || ! $option->group || ! $option->group->is_active) {
-                    throw ValidationException::withMessages([
-                        "items.{$index}.modifiers.{$modIndex}.modifier_option_id" => 'Opsi modifier tidak ditemukan atau tidak aktif.',
-                    ]);
-                }
-
-                $groupId = (int) $option->modifier_group_id;
-                if (! empty($allowedGroups) && ! array_key_exists($groupId, $allowedGroups)) {
-                    throw ValidationException::withMessages([
-                        "items.{$index}.modifiers.{$modIndex}.modifier_option_id" => "Modifier '{$option->name}' tidak tersedia untuk produk '{$product->name}'.",
-                    ]);
-                }
-
-                $modQty = max(1, (int) ($modRow['quantity'] ?? 1));
-                $priceAdj = round((float) $option->price_adjustment, 2);
-                $modSub = round($priceAdj * $modQty, 2);
-                $modifiersUnitTotal += $modSub;
-                $selectedCountByGroup[$groupId] = ($selectedCountByGroup[$groupId] ?? 0) + 1;
-
-                $selectedModifiers[] = [
-                    'modifier_group_id' => $groupId,
-                    'modifier_option_id' => $optionId,
-                    'modifier_group_name' => (string) $option->group->name,
-                    'modifier_option_name' => (string) $option->name,
-                    'price_adjustment' => $priceAdj,
-                    'quantity' => $modQty,
-                    'subtotal' => $modSub,
-                ];
-            }
-
-            foreach ($allowedGroups as $groupId => $groupRule) {
-                $picked = (int) ($selectedCountByGroup[$groupId] ?? 0);
-                $minReq = $groupRule->is_required ? max(1, (int) $groupRule->min_select) : (int) $groupRule->min_select;
-                if ($picked < $minReq) {
-                    throw ValidationException::withMessages([
-                        "items.{$index}.modifiers" => "Grup modifier '{$groupRule->name}' wajib dipilih minimal {$minReq} opsi untuk produk '{$product->name}'.",
-                    ]);
-                }
-                if ($groupRule->max_select !== null && $picked > (int) $groupRule->max_select) {
-                    throw ValidationException::withMessages([
-                        "items.{$index}.modifiers" => "Grup modifier '{$groupRule->name}' maksimal {$groupRule->max_select} opsi untuk produk '{$product->name}'.",
-                    ]);
-                }
-            }
-
-            $modifiersUnitTotal = round($modifiersUnitTotal, 2);
-            $effectiveUnitPrice = round($unitPrice + $modifiersUnitTotal, 2);
-            $lineSubtotal = round($quantity * $effectiveUnitPrice, 2);
-            $itemDiscountType = (string) ($row['discount_type'] ?? SalesDiscountType::None->value);
-            $itemDiscountValue = round(max(0.0, (float) ($row['discount_value'] ?? 0)), 2);
-            if ($itemDiscountType === SalesDiscountType::Percentage->value) {
-                $itemDiscountValue = min($itemDiscountValue, 100.0);
-            }
-            $itemDiscountAmount = $this->calculateDiscount($lineSubtotal, $itemDiscountType, $itemDiscountValue);
-
-            $taxableBase = round(max(0.0, $lineSubtotal - $itemDiscountAmount), 2);
-            $taxRate = $product->is_taxable ? round((float) $product->tax_rate, 2) : 0.0;
-            if ($taxRate > $maxTaxRate) {
-                $maxTaxRate = $taxRate;
-            }
-            $lineTaxAmount = $taxRate > 0 ? round($taxableBase * ($taxRate / 100), 2) : 0.0;
-            $lineTotal = round($taxableBase + $lineTaxAmount, 2);
-
-            $subtotalSum += $lineSubtotal;
-            $itemDiscountSum += $itemDiscountAmount;
-            $taxSum += $lineTaxAmount;
-
-            $lines[] = [
-                'product_id' => $productId,
-                'product_variant_id' => (int) $vu->variant->id,
-                'product_variant_unit_id' => (int) $vu->id,
-                'product_name' => (string) $product->name,
-                'variant_name' => $vu->variant->name,
-                'sku' => $vu->variant->sku,
-                'unit_name' => (string) ($vu->unit?->name ?? 'Pcs'),
-                'unit_code' => $vu->unit?->code,
-                'conversion_value' => $conversion,
-                'quantity' => $quantity,
-                'base_quantity' => $baseQuantity,
-                'unit_price' => $unitPrice,
-                'modifiers_total' => $modifiersUnitTotal,
-                'modifiers' => $selectedModifiers,
-                'discount_type' => $itemDiscountType,
-                'discount_value' => $itemDiscountValue,
-                'discount_amount' => $itemDiscountAmount,
-                'tax_rate' => $taxRate,
-                'tax_amount' => $lineTaxAmount,
-                'subtotal' => $lineSubtotal,
-                'total' => $lineTotal,
-                'track_stock' => (bool) $product->track_stock,
-                'notes' => $row['notes'] ?? null,
-                'course_number' => max(1, min(3, (int) ($row['course_number'] ?? 1))),
-                'is_held_for_kitchen' => (bool) ($row['is_held_for_kitchen'] ?? false),
-            ];
-        }
-
-        $subtotalSum = round($subtotalSum, 2);
-        $itemDiscountSum = round($itemDiscountSum, 2);
-        $netBeforeOrderDiscount = round(max(0.0, $subtotalSum - $itemDiscountSum), 2);
-        $normalizedOrderDiscountValue = round(max(0.0, $orderDiscountValue), 2);
-        if ($orderDiscountType === SalesDiscountType::Percentage->value) {
-            $normalizedOrderDiscountValue = min($normalizedOrderDiscountValue, 100.0);
-        }
-        $orderDiscountAmount = $this->calculateDiscount($netBeforeOrderDiscount, $orderDiscountType, $normalizedOrderDiscountValue);
-        $totalDiscountAmount = round($itemDiscountSum + $orderDiscountAmount, 2);
-
-        $netAfterAllDiscounts = round(max(0.0, $subtotalSum - $totalDiscountAmount), 2);
-        $normalizedServiceChargeRate = round(max(0.0, min(100.0, $serviceChargeRate)), 2);
-        $serviceChargeAmount = $normalizedServiceChargeRate > 0
-            ? round($netAfterAllDiscounts * ($normalizedServiceChargeRate / 100), 2)
-            : 0.0;
-
-        // Praktik F&B (PB1): jika ada service charge dan item kena pajak, pajak dikenakan pula atas service charge.
-        $serviceChargeTax = ($serviceChargeAmount > 0 && $maxTaxRate > 0)
-            ? round($serviceChargeAmount * ($maxTaxRate / 100), 2)
-            : 0.0;
-
-        $taxSum = round($taxSum + $serviceChargeTax, 2);
-        $grandTotal = round(max(0.0, $subtotalSum - $totalDiscountAmount + $serviceChargeAmount + $taxSum), 2);
-
-        return [
-            'lines' => $lines,
-            'subtotal' => $subtotalSum,
+        return $pipeline->evaluate([
+            'merchant_id' => $merchantId,
+            'branch_id' => $branchId,
+            'customer_id' => $customerId,
+            'raw_items' => $rawItems,
+            'order_discount_id' => $orderDiscountId,
+            'voucher_code' => $voucherCode,
+            'enforce_voucher' => $enforceVoucher,
             'order_discount_type' => $orderDiscountType,
-            'order_discount_value' => $normalizedOrderDiscountValue,
-            'order_discount_amount' => $orderDiscountAmount,
-            'total_discount_amount' => $totalDiscountAmount,
-            'service_charge_rate' => $normalizedServiceChargeRate,
-            'service_charge_amount' => $serviceChargeAmount,
-            'tax_amount' => $taxSum,
-            'grand_total' => $grandTotal,
-        ];
-    }
-
-    private function calculateDiscount(float $baseAmount, string $type, float $value): float
-    {
-        if ($baseAmount <= 0 || $value <= 0) {
-            return 0.0;
-        }
-
-        return match ($type) {
-            SalesDiscountType::Percentage->value => round(min($baseAmount, $baseAmount * (min($value, 100.0) / 100)), 2),
-            SalesDiscountType::Fixed->value => round(min($baseAmount, $value), 2),
-            default => 0.0,
-        };
+            'order_discount_value' => $orderDiscountValue,
+            'price_list_id' => $priceListId,
+            'order_type' => $orderType ?? SalesOrderType::Retail,
+            'service_charge_rate' => $serviceChargeRate,
+            'check_sold_out' => $checkSoldOut,
+            'discount_policy' => $discountPolicy,
+            'discount_reason_code_id' => $discountReasonCodeId,
+            'discount_reason_note' => $discountReasonNote,
+            'supervisor_pin' => $supervisorPin,
+            'acting_user' => $actingUser,
+            'enforce_guardrails' => $enforceGuardrails,
+        ]);
     }
 
     /**
@@ -1375,12 +1201,47 @@ class SalesTransactionService
         $cashPaid = 0.0;
         $nonCashPaid = 0.0;
 
+        $merchantId = MerchantContext::id();
+        $masterMethods = collect();
+        $requestedMasterIds = collect($payments)
+            ->pluck('payment_method_id')
+            ->filter(fn ($id) => is_numeric($id) && (int) $id > 0)
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($requestedMasterIds !== [] && $merchantId !== null && Schema::hasTable('payment_methods')) {
+            $masterMethods = PaymentMethod::query()
+                ->where('merchant_id', $merchantId)
+                ->where('is_active', true)
+                ->whereIn('scope', ['sales', 'both'])
+                ->whereIn('id', $requestedMasterIds)
+                ->get()
+                ->keyBy('id');
+        }
+
         foreach ($payments as $index => $row) {
-            $method = SalesPaymentMethod::tryFrom((string) ($row['payment_method'] ?? ''));
-            if (! $method) {
-                throw ValidationException::withMessages([
-                    "payments.{$index}.payment_method" => 'Metode pembayaran tidak valid.',
-                ]);
+            $masterMethod = null;
+            $rawMasterId = $row['payment_method_id'] ?? null;
+
+            if ($rawMasterId !== null && $rawMasterId !== '') {
+                $masterId = (int) $rawMasterId;
+                $masterMethod = $masterMethods->get($masterId);
+                if (! $masterMethod) {
+                    throw ValidationException::withMessages([
+                        "payments.{$index}.payment_method_id" => 'Metode pembayaran tidak ditemukan atau tidak aktif untuk penjualan.',
+                    ]);
+                }
+                $method = SalesPaymentMethod::tryFrom($masterMethod->toSalesPaymentMethod())
+                    ?? SalesPaymentMethod::BankTransfer;
+            } else {
+                $method = SalesPaymentMethod::tryFrom((string) ($row['payment_method'] ?? ''));
+                if (! $method) {
+                    throw ValidationException::withMessages([
+                        "payments.{$index}.payment_method" => 'Metode pembayaran tidak valid.',
+                    ]);
+                }
             }
 
             $amount = round((float) ($row['amount'] ?? 0), 2);
@@ -1390,15 +1251,24 @@ class SalesTransactionService
                 ]);
             }
 
-            if ($method->isCash()) {
+            if ($masterMethod ? $masterMethod->isCash() : $method->isCash()) {
                 $cashPaid += $amount;
             } else {
                 $nonCashPaid += $amount;
             }
 
+            $mdrRate = $masterMethod ? round((float) $masterMethod->mdr_rate, 2) : 0.0;
+            $fixedFee = $masterMethod ? round((float) $masterMethod->fixed_fee, 2) : 0.0;
+            $feeAmount = $masterMethod ? round(($amount * ($mdrRate / 100)) + $fixedFee, 2) : 0.0;
+
             $normalized[] = [
+                'payment_method_id' => $masterMethod ? (int) $masterMethod->id : null,
+                'cash_bank_account_id' => $masterMethod?->cash_bank_account_id !== null ? (int) $masterMethod->cash_bank_account_id : null,
                 'payment_method' => $method->value,
+                'payment_method_name' => $masterMethod ? (string) $masterMethod->name : $method->label(),
                 'amount' => $amount,
+                'mdr_rate' => $mdrRate,
+                'fee_amount' => $feeAmount,
                 'reference_number' => isset($row['reference_number']) && trim((string) $row['reference_number']) !== ''
                     ? trim((string) $row['reference_number'])
                     : null,
@@ -1429,6 +1299,38 @@ class SalesTransactionService
     }
 
     /**
+     * @param  array<int, array<string, mixed>>  $payments
+     * @return array<int, array<string, mixed>>
+     */
+    private function buildSalesPaymentRows(int $merchantId, int $transactionId, array $payments, Carbon $now): array
+    {
+        $hasMasterCols = Schema::hasColumn('sales_payments', 'payment_method_id');
+
+        return array_map(function (array $payment) use ($merchantId, $transactionId, $now, $hasMasterCols): array {
+            $row = [
+                'merchant_id' => $merchantId,
+                'sales_transaction_id' => $transactionId,
+                'payment_method' => $payment['payment_method'],
+                'amount' => $payment['amount'],
+                'reference_number' => $payment['reference_number'],
+                'paid_at' => $now,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+
+            if ($hasMasterCols) {
+                $row['payment_method_id'] = $payment['payment_method_id'] ?? null;
+                $row['cash_bank_account_id'] = $payment['cash_bank_account_id'] ?? null;
+                $row['payment_method_name'] = $payment['payment_method_name'] ?? null;
+                $row['mdr_rate'] = $payment['mdr_rate'] ?? 0;
+                $row['fee_amount'] = $payment['fee_amount'] ?? 0;
+            }
+
+            return $row;
+        }, $payments);
+    }
+
+    /**
      * Simpan sales_transaction_items dan (jika deductStock = true) potong stok secara deterministik (DEC-07).
      *
      * @param  array<int, array<string, mixed>>  $lines
@@ -1439,23 +1341,38 @@ class SalesTransactionService
         array $lines,
         bool $deductStock,
         mixed $soldAt,
+        array $appliedDiscounts = [],
+        array &$itemIdByLineIndex = [],
     ): float {
         // DEC-07: Urutkan deterministik berdasarkan product_variant_id ASC sebelum memutasi stok.
         usort($lines, fn (array $a, array $b) => [$a['product_variant_id'], $a['product_variant_unit_id']] <=> [$b['product_variant_id'], $b['product_variant_unit_id']]);
 
         $totalCogs = 0.0;
         $itemRows = [];
+        $lineOriginalIndices = [];
         $lineModifiersList = [];
+        $lineComponentsList = [];
         $hasAnyModifiers = false;
+        $hasAnyComponents = false;
         $hasModifiersTotalColumn = Schema::hasColumn('sales_transaction_items', 'modifiers_total');
+        $hasOrderDiscountAllocatedColumn = Schema::hasColumn('sales_transaction_items', 'order_discount_allocated');
         $hasModifiersTable = Schema::hasTable('sales_transaction_item_modifiers');
+        $hasComponentsTable = Schema::hasTable('sales_transaction_item_components');
+        $hasItemLevelDiscountAudit = collect($appliedDiscounts)->contains(fn (array $d) => ($d['line_index'] ?? null) !== null);
         $now = now();
 
-        // Batch-load resep aktif untuk seluruh varian & modifier pada transaksi ini (ZERO N+1).
+        // Batch-load resep aktif untuk seluruh varian (reguler + komponen paket) & modifier pada transaksi ini (ZERO N+1).
         $activeRecipesByVariant = [];
         $modifierRecipesByOption = [];
         if ($deductStock && Schema::hasTable('product_recipes') && Schema::hasTable('product_recipe_items')) {
-            $lineVariantIds = array_values(array_unique(array_map(fn (array $l) => (int) $l['product_variant_id'], $lines)));
+            $lineVariantIds = [];
+            foreach ($lines as $l) {
+                $lineVariantIds[] = (int) $l['product_variant_id'];
+                foreach (($l['bundle_components'] ?? []) as $comp) {
+                    $lineVariantIds[] = (int) $comp['product_variant_id'];
+                }
+            }
+            $lineVariantIds = array_values(array_unique(array_filter($lineVariantIds, fn (int $id) => $id > 0)));
             if (! empty($lineVariantIds)) {
                 $recipes = DB::table('product_recipes')
                     ->where('merchant_id', $merchantId)
@@ -1521,26 +1438,50 @@ class SalesTransactionService
             }
         }
 
-        // Kumpulkan kebutuhan bahan baku per line & agregasi per ingredient_variant_id (DEC-07: lock deterministik ASC).
-        $lineIngredientUsage = []; // [lineIdx => [[ingredient_variant_id, base_qty], ...]]
-        $aggregatedIngredients = []; // [ingredient_variant_id => total_base_qty]
+        // Kumpulkan kebutuhan bahan baku per line & per komponen paket, agregasi per ingredient_variant_id (DEC-07: lock deterministik ASC).
+        $lineIngredientUsage = [];
+        $componentIngredientUsage = [];
+        $aggregatedIngredients = [];
 
         if ($deductStock && (! empty($activeRecipesByVariant) || ! empty($modifierRecipesByOption))) {
             foreach ($lines as $idx => $line) {
-                $vId = (int) $line['product_variant_id'];
-                if (isset($activeRecipesByVariant[$vId])) {
-                    $rec = $activeRecipesByVariant[$vId];
-                    $yieldQty = (float) $rec['yield_qty'];
-                    foreach ($rec['items'] as $ri) {
-                        $effectiveQty = ((float) $ri->quantity * (1 + ((float) $ri->waste_percent / 100))) / $yieldQty;
-                        $conv = max(0.0001, (float) $ri->conversion_value);
-                        $neededBase = round($effectiveQty * $conv * (float) $line['base_quantity'], 4);
-                        if ($neededBase <= 0) {
+                $bundleComponents = $line['bundle_components'] ?? [];
+                if (! empty($bundleComponents)) {
+                    foreach ($bundleComponents as $cIdx => $comp) {
+                        $compVarId = (int) $comp['product_variant_id'];
+                        if (! isset($activeRecipesByVariant[$compVarId])) {
                             continue;
                         }
-                        $ingVarId = (int) $ri->ingredient_variant_id;
-                        $lineIngredientUsage[$idx][] = ['ingredient_variant_id' => $ingVarId, 'base_qty' => $neededBase];
-                        $aggregatedIngredients[$ingVarId] = round(($aggregatedIngredients[$ingVarId] ?? 0.0) + $neededBase, 4);
+                        $rec = $activeRecipesByVariant[$compVarId];
+                        $yieldQty = (float) $rec['yield_qty'];
+                        foreach ($rec['items'] as $ri) {
+                            $effectiveQty = ((float) $ri->quantity * (1 + ((float) $ri->waste_percent / 100))) / $yieldQty;
+                            $conv = max(0.0001, (float) $ri->conversion_value);
+                            $neededBase = round($effectiveQty * $conv * (float) $comp['base_quantity'], 4);
+                            if ($neededBase <= 0) {
+                                continue;
+                            }
+                            $ingVarId = (int) $ri->ingredient_variant_id;
+                            $componentIngredientUsage[$idx][$cIdx][] = ['ingredient_variant_id' => $ingVarId, 'base_qty' => $neededBase];
+                            $aggregatedIngredients[$ingVarId] = round(($aggregatedIngredients[$ingVarId] ?? 0.0) + $neededBase, 4);
+                        }
+                    }
+                } else {
+                    $vId = (int) $line['product_variant_id'];
+                    if (isset($activeRecipesByVariant[$vId])) {
+                        $rec = $activeRecipesByVariant[$vId];
+                        $yieldQty = (float) $rec['yield_qty'];
+                        foreach ($rec['items'] as $ri) {
+                            $effectiveQty = ((float) $ri->quantity * (1 + ((float) $ri->waste_percent / 100))) / $yieldQty;
+                            $conv = max(0.0001, (float) $ri->conversion_value);
+                            $neededBase = round($effectiveQty * $conv * (float) $line['base_quantity'], 4);
+                            if ($neededBase <= 0) {
+                                continue;
+                            }
+                            $ingVarId = (int) $ri->ingredient_variant_id;
+                            $lineIngredientUsage[$idx][] = ['ingredient_variant_id' => $ingVarId, 'base_qty' => $neededBase];
+                            $aggregatedIngredients[$ingVarId] = round(($aggregatedIngredients[$ingVarId] ?? 0.0) + $neededBase, 4);
+                        }
                     }
                 }
 
@@ -1589,30 +1530,110 @@ class SalesTransactionService
             }
         }
 
+        // DEC-07: Kumpulkan seluruh mutasi barang jadi SalesOut (reguler + komponen paket) dan urutkan deterministik product_variant_id ASC.
+        $salesOutOps = [];
+        if ($deductStock) {
+            foreach ($lines as $idx => $line) {
+                $bundleComponents = $line['bundle_components'] ?? [];
+                if (! empty($bundleComponents)) {
+                    foreach ($bundleComponents as $cIdx => $comp) {
+                        $compVarId = (int) $comp['product_variant_id'];
+                        $compTrackStock = (bool) ($comp['track_stock'] ?? true);
+                        if ($compTrackStock && ! isset($activeRecipesByVariant[$compVarId]) && (float) $comp['base_quantity'] > 0) {
+                            $salesOutOps[] = [
+                                'variant_id' => $compVarId,
+                                'line_idx' => $idx,
+                                'comp_idx' => $cIdx,
+                                'base_quantity' => (float) $comp['base_quantity'],
+                                'note' => 'Penjualan paket '.$line['product_name'].' ('.$transaction->transaction_number.')',
+                            ];
+                        }
+                    }
+                } else {
+                    $vId = (int) $line['product_variant_id'];
+                    if (! isset($activeRecipesByVariant[$vId]) && $line['track_stock'] && (float) $line['base_quantity'] > 0) {
+                        $salesOutOps[] = [
+                            'variant_id' => $vId,
+                            'line_idx' => $idx,
+                            'comp_idx' => null,
+                            'base_quantity' => (float) $line['base_quantity'],
+                            'note' => 'Penjualan POS '.$transaction->transaction_number,
+                        ];
+                    }
+                }
+            }
+
+            usort($salesOutOps, fn (array $a, array $b) => [$a['variant_id'], $a['line_idx'], $a['comp_idx'] ?? -1] <=> [$b['variant_id'], $b['line_idx'], $b['comp_idx'] ?? -1]);
+        }
+
+        $lineSalesOutCost = [];
+        $compSalesOutCost = [];
+
+        foreach ($salesOutOps as $op) {
+            $mutation = $this->stockService->recordMutation(
+                warehouseId: (int) $transaction->warehouse_id,
+                productVariantId: (int) $op['variant_id'],
+                baseQuantity: -1 * (float) $op['base_quantity'],
+                mutationType: MutationType::SalesOut->value,
+                incomingUnitCost: null,
+                referenceType: 'sales_transaction',
+                referenceId: (int) $transaction->id,
+                referenceNumber: $transaction->transaction_number,
+                notes: $op['note'],
+                mutatedAt: $soldAt,
+            );
+            $uCost = round((float) ($mutation->unit_cost ?? 0), 4);
+            $cTotal = round((float) $op['base_quantity'] * $uCost, 2);
+
+            if ($op['comp_idx'] === null) {
+                $lineSalesOutCost[$op['line_idx']] = ['unit_cost' => $uCost, 'total_cogs' => $cTotal];
+            } else {
+                $compSalesOutCost[$op['line_idx']][$op['comp_idx']] = ['unit_cost' => $uCost, 'total_cogs' => $cTotal];
+            }
+        }
+
         foreach ($lines as $idx => $line) {
             $unitCost = 0.0;
             $lineCogs = 0.0;
-            $hasActiveRecipe = isset($activeRecipesByVariant[(int) $line['product_variant_id']]);
+            $bundleComponents = $line['bundle_components'] ?? [];
+            $preparedComponents = [];
 
-            if ($deductStock && ! $hasActiveRecipe && $line['track_stock']) {
-                $mutation = $this->stockService->recordMutation(
-                    warehouseId: (int) $transaction->warehouse_id,
-                    productVariantId: (int) $line['product_variant_id'],
-                    baseQuantity: -1 * (float) $line['base_quantity'],
-                    mutationType: MutationType::SalesOut->value,
-                    incomingUnitCost: null,
-                    referenceType: 'sales_transaction',
-                    referenceId: (int) $transaction->id,
-                    referenceNumber: $transaction->transaction_number,
-                    notes: 'Penjualan POS '.$transaction->transaction_number,
-                    mutatedAt: $soldAt,
-                );
+            if (! empty($bundleComponents)) {
+                foreach ($bundleComponents as $cIdx => $comp) {
+                    $compUnitCost = 0.0;
+                    $compTotalCogs = 0.0;
 
-                $unitCost = round((float) ($mutation->unit_cost ?? 0), 4);
-                $lineCogs = round((float) $line['base_quantity'] * $unitCost, 2);
+                    if (isset($compSalesOutCost[$idx][$cIdx])) {
+                        $compUnitCost = (float) $compSalesOutCost[$idx][$cIdx]['unit_cost'];
+                        $compTotalCogs = (float) $compSalesOutCost[$idx][$cIdx]['total_cogs'];
+                    } elseif ($deductStock && ! empty($componentIngredientUsage[$idx][$cIdx])) {
+                        $compRecipeCost = 0.0;
+                        foreach ($componentIngredientUsage[$idx][$cIdx] as $usage) {
+                            $ingCost = $ingredientUnitCostByVariant[$usage['ingredient_variant_id']] ?? 0.0;
+                            $compRecipeCost += $usage['base_qty'] * $ingCost;
+                        }
+                        $compTotalCogs = round($compRecipeCost, 2);
+                        $compBaseQty = max(0.0001, (float) $comp['base_quantity']);
+                        $compUnitCost = round($compTotalCogs / $compBaseQty, 4);
+                    }
+
+                    $lineCogs = round($lineCogs + $compTotalCogs, 2);
+                    $preparedComponents[] = array_merge($comp, [
+                        'unit_cost' => $compUnitCost,
+                        'total_cogs' => $compTotalCogs,
+                    ]);
+                }
+
+                if ($deductStock && $lineCogs > 0) {
+                    $baseQty = max(0.0001, (float) $line['base_quantity']);
+                    $unitCost = round($lineCogs / $baseQty, 4);
+                }
+            } elseif (isset($lineSalesOutCost[$idx])) {
+                $unitCost = (float) $lineSalesOutCost[$idx]['unit_cost'];
+                $lineCogs = (float) $lineSalesOutCost[$idx]['total_cogs'];
             }
 
-            // Tambahkan HPP bahan baku (dari resep varian dan/atau resep modifier).
+            // Tambahkan HPP bahan baku (dari resep varian reguler dan/atau resep modifier).
             if ($deductStock && ! empty($lineIngredientUsage[$idx])) {
                 $recipeLineCost = 0.0;
                 foreach ($lineIngredientUsage[$idx] as $usage) {
@@ -1658,42 +1679,88 @@ class SalesTransactionService
             if ($hasModifiersTotalColumn) {
                 $itemRow['modifiers_total'] = $line['modifiers_total'] ?? 0;
             }
+            if ($hasOrderDiscountAllocatedColumn) {
+                $itemRow['order_discount_allocated'] = $line['order_discount_allocated'] ?? 0;
+            }
             if (Schema::hasColumn('sales_transaction_items', 'course_number')) {
                 $itemRow['course_number'] = (int) ($line['course_number'] ?? 1);
                 $itemRow['is_held_for_kitchen'] = (bool) ($line['is_held_for_kitchen'] ?? false);
             }
 
             $itemRows[] = $itemRow;
+            $lineOriginalIndices[] = isset($line['line_index']) ? (int) $line['line_index'] : $idx;
             $mods = $line['modifiers'] ?? [];
             $lineModifiersList[] = $mods;
+            $lineComponentsList[] = $preparedComponents;
             if (! empty($mods)) {
                 $hasAnyModifiers = true;
+            }
+            if (! empty($preparedComponents)) {
+                $hasAnyComponents = true;
             }
         }
 
         if (! empty($itemRows)) {
-            if ($hasAnyModifiers && $hasModifiersTable) {
+            $needsInsertedIds = ($hasAnyModifiers && $hasModifiersTable)
+                || ($hasAnyComponents && $hasComponentsTable)
+                || $hasItemLevelDiscountAudit;
+
+            if ($needsInsertedIds) {
                 $modifierInsertRows = [];
+                $componentInsertRows = [];
                 foreach ($itemRows as $idx => $itemRow) {
-                    $itemId = DB::table('sales_transaction_items')->insertGetId($itemRow);
-                    foreach ($lineModifiersList[$idx] as $mod) {
-                        $modifierInsertRows[] = [
-                            'merchant_id' => $merchantId,
-                            'sales_transaction_item_id' => $itemId,
-                            'modifier_group_id' => $mod['modifier_group_id'],
-                            'modifier_option_id' => $mod['modifier_option_id'],
-                            'modifier_group_name' => $mod['modifier_group_name'],
-                            'modifier_option_name' => $mod['modifier_option_name'],
-                            'price_adjustment' => $mod['price_adjustment'],
-                            'quantity' => $mod['quantity'],
-                            'subtotal' => $mod['subtotal'],
-                            'created_at' => $now,
-                            'updated_at' => $now,
-                        ];
+                    $itemId = (int) DB::table('sales_transaction_items')->insertGetId($itemRow);
+                    $itemIdByLineIndex[$lineOriginalIndices[$idx]] = $itemId;
+
+                    if ($hasModifiersTable && ! empty($lineModifiersList[$idx])) {
+                        foreach ($lineModifiersList[$idx] as $mod) {
+                            $modifierInsertRows[] = [
+                                'merchant_id' => $merchantId,
+                                'sales_transaction_item_id' => $itemId,
+                                'modifier_group_id' => $mod['modifier_group_id'],
+                                'modifier_option_id' => $mod['modifier_option_id'],
+                                'modifier_group_name' => $mod['modifier_group_name'],
+                                'modifier_option_name' => $mod['modifier_option_name'],
+                                'price_adjustment' => $mod['price_adjustment'],
+                                'quantity' => $mod['quantity'],
+                                'subtotal' => $mod['subtotal'],
+                                'created_at' => $now,
+                                'updated_at' => $now,
+                            ];
+                        }
+                    }
+
+                    if ($hasComponentsTable && ! empty($lineComponentsList[$idx])) {
+                        foreach ($lineComponentsList[$idx] as $comp) {
+                            $componentInsertRows[] = [
+                                'merchant_id' => $merchantId,
+                                'sales_transaction_item_id' => $itemId,
+                                'product_bundle_group_id' => $comp['product_bundle_group_id'] ?? null,
+                                'product_bundle_item_id' => $comp['product_bundle_item_id'] ?? null,
+                                'group_name' => $comp['group_name'] ?? null,
+                                'product_id' => (int) $comp['product_id'],
+                                'product_variant_id' => (int) $comp['product_variant_id'],
+                                'product_variant_unit_id' => (int) $comp['product_variant_unit_id'],
+                                'product_name' => (string) $comp['product_name'],
+                                'variant_name' => $comp['variant_name'] ?? null,
+                                'unit_name' => (string) $comp['unit_name'],
+                                'conversion_value' => (float) $comp['conversion_value'],
+                                'quantity' => (float) $comp['quantity'],
+                                'base_quantity' => (float) $comp['base_quantity'],
+                                'upcharge_amount' => (float) ($comp['upcharge_amount'] ?? 0),
+                                'unit_cost' => (float) ($comp['unit_cost'] ?? 0),
+                                'total_cogs' => (float) ($comp['total_cogs'] ?? 0),
+                                'created_at' => $now,
+                                'updated_at' => $now,
+                            ];
+                        }
                     }
                 }
                 if (! empty($modifierInsertRows)) {
                     SalesTransactionItemModifier::query()->insert($modifierInsertRows);
+                }
+                if (! empty($componentInsertRows)) {
+                    SalesTransactionItemComponent::query()->insert($componentInsertRows);
                 }
             } else {
                 SalesTransactionItem::query()->insert($itemRows);
@@ -1703,9 +1770,286 @@ class SalesTransactionService
         return round($totalCogs, 2);
     }
 
+    /**
+     * @param  array<int, array<string, mixed>>  $appliedDiscounts
+     * @param  array<int, int>  $itemIdByLineIndex
+     */
+    private function persistAppliedDiscounts(
+        int $merchantId,
+        SalesTransaction $transaction,
+        array $appliedDiscounts,
+        array $itemIdByLineIndex,
+        mixed $now,
+    ): void {
+        if (empty($appliedDiscounts) || ! Schema::hasTable('sales_transaction_discounts')) {
+            return;
+        }
+
+        $rows = [];
+        foreach ($appliedDiscounts as $disc) {
+            $lineIdx = $disc['line_index'] ?? null;
+            $itemId = ($lineIdx !== null && isset($itemIdByLineIndex[(int) $lineIdx]))
+                ? $itemIdByLineIndex[(int) $lineIdx]
+                : null;
+
+            $rows[] = [
+                'merchant_id' => $merchantId,
+                'sales_transaction_id' => (int) $transaction->id,
+                'sales_transaction_item_id' => $itemId,
+                'source_type' => (string) $disc['source_type'],
+                'source_id' => $disc['source_id'] !== null ? (int) $disc['source_id'] : null,
+                'source_code' => $disc['source_code'] !== null ? (string) $disc['source_code'] : null,
+                'name' => (string) $disc['name'],
+                'scope' => (string) $disc['scope'],
+                'discount_type' => (string) $disc['discount_type'],
+                'discount_value' => round((float) ($disc['discount_value'] ?? 0), 2),
+                'discount_amount' => round((float) ($disc['discount_amount'] ?? 0), 2),
+                'reason_code_id' => ! empty($disc['reason_code_id']) ? (int) $disc['reason_code_id'] : null,
+                'reason_note' => $disc['reason_note'] ?? null,
+                'authorized_by' => ! empty($disc['authorized_by']) ? (int) $disc['authorized_by'] : null,
+                'metadata' => isset($disc['metadata']) ? json_encode($disc['metadata']) : null,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
+        }
+
+        if (! empty($rows)) {
+            SalesTransactionDiscount::query()->insert($rows);
+        }
+    }
+
+    /**
+     * Kunci & increment kuota promo secara atomik (diurutkan ID ASC cegah deadlock).
+     *
+     * @param  array<int, int>  $promotionIds
+     */
+    private function reservePromotionQuotas(int $merchantId, array $promotionIds): void
+    {
+        $cleanIds = array_values(array_unique(array_filter(array_map('intval', $promotionIds), fn (int $id) => $id > 0)));
+        if (empty($cleanIds) || ! Schema::hasTable('promotions')) {
+            return;
+        }
+
+        sort($cleanIds);
+
+        $promos = Promotion::query()
+            ->where('merchant_id', $merchantId)
+            ->whereIn('id', $cleanIds)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+
+        foreach ($promos as $promo) {
+            if ($promo->max_uses_total !== null && (int) $promo->used_count >= (int) $promo->max_uses_total) {
+                throw ValidationException::withMessages([
+                    'promotions' => "Kuota promo '{$promo->name}' baru saja habis. Silakan muat ulang kalkulasi keranjang.",
+                ]);
+            }
+            $promo->increment('used_count');
+        }
+    }
+
+    /**
+     * Kembalikan kuota promo ketika transaksi selesai di-void.
+     */
+    private function restorePromotionQuotas(int $merchantId, int $transactionId): void
+    {
+        if (! Schema::hasTable('promotions') || ! Schema::hasTable('sales_transaction_discounts')) {
+            return;
+        }
+
+        $promoIds = DB::table('sales_transaction_discounts')
+            ->where('merchant_id', $merchantId)
+            ->where('sales_transaction_id', $transactionId)
+            ->where('source_type', TransactionDiscountSource::Promotion->value)
+            ->whereNotNull('source_id')
+            ->distinct()
+            ->pluck('source_id')
+            ->map(fn ($id) => (int) $id)
+            ->filter(fn (int $id) => $id > 0)
+            ->values()
+            ->all();
+
+        if (empty($promoIds)) {
+            return;
+        }
+
+        sort($promoIds);
+
+        $promos = Promotion::query()
+            ->where('merchant_id', $merchantId)
+            ->whereIn('id', $promoIds)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+
+        foreach ($promos as $promo) {
+            if ((int) $promo->used_count > 0) {
+                $promo->decrement('used_count');
+            }
+        }
+    }
+
+    /**
+     * Kunci & klaim voucher secara atomik (anti double-spend antar kasir).
+     *
+     * @param  array<string, mixed>|null  $appliedVoucher
+     */
+    private function reserveVoucherRedemption(
+        int $merchantId,
+        int $transactionId,
+        ?int $customerId,
+        ?array $appliedVoucher,
+        Carbon $now,
+    ): void {
+        if ($appliedVoucher === null || ! Schema::hasTable('vouchers')) {
+            return;
+        }
+
+        $voucherId = (int) ($appliedVoucher['voucher_id'] ?? 0);
+        if ($voucherId <= 0) {
+            return;
+        }
+
+        $voucher = Voucher::query()
+            ->where('merchant_id', $merchantId)
+            ->where('id', $voucherId)
+            ->lockForUpdate()
+            ->first();
+
+        if (! $voucher || ! $voucher->is_active) {
+            throw ValidationException::withMessages([
+                'voucher_code' => 'Voucher tidak ditemukan atau sudah tidak aktif.',
+            ]);
+        }
+
+        if ($voucher->total_quota !== null && (int) $voucher->used_count >= (int) $voucher->total_quota) {
+            throw ValidationException::withMessages([
+                'voucher_code' => "Kuota voucher '{$voucher->name}' baru saja habis.",
+            ]);
+        }
+
+        if ($voucher->per_customer_limit !== null) {
+            if ($customerId === null) {
+                throw ValidationException::withMessages([
+                    'voucher_code' => "Pilih pelanggan terlebih dahulu untuk memakai voucher '{$voucher->name}'.",
+                ]);
+            }
+            if (Schema::hasTable('voucher_redemptions')) {
+                $usedByCustomer = DB::table('voucher_redemptions')
+                    ->where('merchant_id', $merchantId)
+                    ->where('voucher_id', $voucher->id)
+                    ->where('customer_id', $customerId)
+                    ->where('status', VoucherRedemptionStatus::Redeemed->value)
+                    ->count();
+                if ($usedByCustomer >= (int) $voucher->per_customer_limit) {
+                    throw ValidationException::withMessages([
+                        'voucher_code' => "Pelanggan ini sudah mencapai batas pemakaian voucher '{$voucher->name}'.",
+                    ]);
+                }
+            }
+        }
+
+        $voucherCodeId = ! empty($appliedVoucher['voucher_code_id']) ? (int) $appliedVoucher['voucher_code_id'] : null;
+        if ($voucherCodeId !== null && Schema::hasTable('voucher_codes')) {
+            $codeModel = VoucherCode::query()
+                ->where('merchant_id', $merchantId)
+                ->where('voucher_id', $voucher->id)
+                ->where('id', $voucherCodeId)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $codeModel || $codeModel->status !== VoucherCodeStatus::Available) {
+                throw ValidationException::withMessages([
+                    'voucher_code' => 'Kode voucher unik ini baru saja digunakan atau dinonaktifkan.',
+                ]);
+            }
+
+            $codeModel->update([
+                'status' => VoucherCodeStatus::Redeemed->value,
+                'redeemed_by_customer_id' => $customerId,
+                'redeemed_transaction_id' => $transactionId,
+                'redeemed_at' => $now,
+            ]);
+        }
+
+        $voucher->increment('used_count');
+
+        if (Schema::hasTable('voucher_redemptions')) {
+            $redemption = new VoucherRedemption([
+                'voucher_id' => $voucher->id,
+                'voucher_code_id' => $voucherCodeId,
+                'sales_transaction_id' => $transactionId,
+                'customer_id' => $customerId,
+                'code_used' => (string) ($appliedVoucher['code_used'] ?? ''),
+                'discount_amount' => round((float) ($appliedVoucher['discount_amount'] ?? 0), 2),
+                'status' => VoucherRedemptionStatus::Redeemed->value,
+                'redeemed_at' => $now,
+            ]);
+            $redemption->merchant_id = $merchantId;
+            $redemption->save();
+        }
+    }
+
+    /**
+     * Kembalikan kuota & status kode unik voucher saat transaksi selesai di-void.
+     */
+    private function restoreVoucherRedemptions(int $merchantId, int $transactionId): void
+    {
+        if (! Schema::hasTable('voucher_redemptions') || ! Schema::hasTable('vouchers')) {
+            return;
+        }
+
+        $redemptions = VoucherRedemption::query()
+            ->where('merchant_id', $merchantId)
+            ->where('sales_transaction_id', $transactionId)
+            ->where('status', VoucherRedemptionStatus::Redeemed->value)
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+
+        if ($redemptions->isEmpty()) {
+            return;
+        }
+
+        $now = now();
+        foreach ($redemptions as $redemption) {
+            $redemption->update([
+                'status' => VoucherRedemptionStatus::Restored->value,
+                'restored_at' => $now,
+            ]);
+
+            $voucher = Voucher::query()
+                ->where('merchant_id', $merchantId)
+                ->where('id', (int) $redemption->voucher_id)
+                ->lockForUpdate()
+                ->first();
+
+            if ($voucher && (int) $voucher->used_count > 0) {
+                $voucher->decrement('used_count');
+            }
+
+            if ($redemption->voucher_code_id !== null && Schema::hasTable('voucher_codes')) {
+                $codeModel = VoucherCode::query()
+                    ->where('merchant_id', $merchantId)
+                    ->where('id', (int) $redemption->voucher_code_id)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($codeModel && $codeModel->status === VoucherCodeStatus::Redeemed) {
+                    $codeModel->update([
+                        'status' => VoucherCodeStatus::Available->value,
+                        'redeemed_by_customer_id' => null,
+                        'redeemed_transaction_id' => null,
+                        'redeemed_at' => null,
+                    ]);
+                }
+            }
+        }
+    }
+
     private function loadFullRelations(SalesTransaction $transaction): SalesTransaction
     {
-        $itemRelation = Schema::hasTable('sales_transaction_item_modifiers') ? 'items.modifiers' : 'items';
         $relations = [
             'branch:id,name',
             'warehouse:id,name',
@@ -1713,13 +2057,44 @@ class SalesTransactionService
             'customer:id,code,name,phone',
             'creator:id,name',
             'voider:id,name',
-            $itemRelation,
+            'items',
             'payments',
         ];
+        if (Schema::hasTable('sales_transaction_item_modifiers')) {
+            $relations[] = 'items.modifiers';
+        }
+        if (Schema::hasTable('sales_transaction_item_components')) {
+            $relations[] = 'items.components';
+        }
         if (Schema::hasTable('dining_tables')) {
             $relations[] = 'diningTable:id,code,name';
         }
+        if (Schema::hasTable('sales_transaction_discounts')) {
+            $relations[] = Schema::hasTable('reason_codes')
+                ? 'appliedDiscounts.reasonCode:id,code,name'
+                : 'appliedDiscounts';
+            $relations[] = 'appliedDiscounts.authorizer:id,name';
+        }
 
         return $transaction->load($relations);
+    }
+
+    private function assertValidPriceList(int $merchantId, ?int $priceListId): void
+    {
+        if ($priceListId === null || ! Schema::hasTable('price_lists')) {
+            return;
+        }
+
+        $exists = DB::table('price_lists')
+            ->where('id', $priceListId)
+            ->where('merchant_id', $merchantId)
+            ->where('is_active', true)
+            ->exists();
+
+        if (! $exists) {
+            throw ValidationException::withMessages([
+                'price_list_id' => 'Daftar harga tidak valid atau tidak aktif.',
+            ]);
+        }
     }
 }

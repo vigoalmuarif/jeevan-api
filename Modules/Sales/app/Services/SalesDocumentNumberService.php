@@ -6,6 +6,7 @@ namespace Modules\Sales\Services;
 
 use Illuminate\Support\Facades\DB;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Services\DocumentNumberSeriesService;
 
 class SalesDocumentNumberService
 {
@@ -71,9 +72,22 @@ class SalesDocumentNumberService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
-        $period = now()->format('Ymd');
-        $prefix = $code.'-'.$period.'-';
+        $seriesType = match ($code) {
+            'POS' => 'sales_transaction',
+            'SRT' => 'sales_return',
+            'SHF' => 'cashier_shift',
+            default => null,
+        };
+
         $now = now();
+        $custom = $seriesType !== null
+            ? app(DocumentNumberSeriesService::class)->resolveRuntimeConfig((int) $merchantId, $seriesType, $now)
+            : null;
+
+        $period = $custom['period_key'] ?? $now->format('Ymd');
+        $prefix = $custom['rendered_prefix'] ?? ($code.'-'.$period.'-');
+        $padding = $custom['padding_length'] ?? 6;
+        $minStart = $custom['next_number'] ?? 1;
 
         // Ensure sequence row exists for (merchant_id, doc_type, period) without locking the merchants table.
         DB::table('sales_document_sequences')->insertOrIgnore([
@@ -102,12 +116,15 @@ class SalesDocumentNumberService
                 ->orderByDesc($column)
                 ->value($column);
 
-            if ($previous && preg_match('/-(\d+)$/', (string) $previous, $matches)) {
-                $current = (int) $matches[1];
+            if ($previous) {
+                $suffix = substr((string) $previous, strlen($prefix));
+                if (ctype_digit($suffix)) {
+                    $current = (int) $suffix;
+                }
             }
         }
 
-        $next = $current + 1;
+        $next = max($minStart, $current + 1);
 
         DB::table('sales_document_sequences')
             ->where('merchant_id', $merchantId)
@@ -118,6 +135,6 @@ class SalesDocumentNumberService
                 'updated_at' => $now,
             ]);
 
-        return $prefix.str_pad((string) $next, 6, '0', STR_PAD_LEFT);
+        return $prefix.str_pad((string) $next, $padding, '0', STR_PAD_LEFT);
     }
 }

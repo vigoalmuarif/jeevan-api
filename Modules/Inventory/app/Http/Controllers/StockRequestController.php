@@ -8,8 +8,10 @@ use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Modules\Core\Abstracts\BaseController;
 use Modules\Inventory\Http\Requests\ApproveStockRequestRequest;
 use Modules\Inventory\Http\Requests\CancelStockRequestRequest;
+use Modules\Inventory\Http\Requests\ConvertStockRequestToPurchaseRequestRequest;
 use Modules\Inventory\Http\Requests\ConvertStockRequestToTransferRequest;
 use Modules\Inventory\Http\Requests\RejectStockRequestRequest;
+use Modules\Inventory\Http\Requests\StockRequestIndexRequest;
 use Modules\Inventory\Http\Requests\StockRequestProductOptionsRequest;
 use Modules\Inventory\Http\Requests\StoreStockRequestRequest;
 use Modules\Inventory\Http\Requests\UpdateStockRequestRequest;
@@ -17,6 +19,7 @@ use Modules\Inventory\Services\StockRequestService;
 use Modules\Inventory\Transformers\StockRequestListResource;
 use Modules\Inventory\Transformers\StockRequestResource;
 use Modules\Inventory\Transformers\StockTransferResource;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class StockRequestController extends BaseController
 {
@@ -24,9 +27,21 @@ class StockRequestController extends BaseController
         protected StockRequestService $service
     ) {}
 
-    public function index(Request $request): AnonymousResourceCollection
+    public function index(StockRequestIndexRequest $request): AnonymousResourceCollection
     {
         return StockRequestListResource::collection($this->service->getPaginated($request));
+    }
+
+    public function summary(StockRequestIndexRequest $request): JsonResponse
+    {
+        return response()->json([
+            'data' => $this->service->getSummary($request),
+        ]);
+    }
+
+    public function export(StockRequestIndexRequest $request): StreamedResponse
+    {
+        return $this->service->streamExportCsv($request);
     }
 
     public function options(): JsonResponse
@@ -43,11 +58,16 @@ class StockRequestController extends BaseController
 
     public function lowStockSuggestions(Request $request): JsonResponse
     {
-        $warehouseId = (int) $request->query('destination_warehouse_id');
-        $branchId = $request->query('branch_id') ? (int) $request->query('branch_id') : null;
+        $validated = $request->validate([
+            'destination_warehouse_id' => ['required', 'integer', 'min:1'],
+            'branch_id' => ['nullable', 'integer', 'min:1'],
+        ]);
 
         return response()->json([
-            'data' => $this->service->getLowStockSuggestions($warehouseId, $branchId),
+            'data' => $this->service->getLowStockSuggestions(
+                (int) $validated['destination_warehouse_id'],
+                isset($validated['branch_id']) ? (int) $validated['branch_id'] : null,
+            ),
         ]);
     }
 
@@ -55,20 +75,26 @@ class StockRequestController extends BaseController
     {
         $created = $this->service->create($request->validated(), $request->validated('items'));
 
-        return (new StockRequestResource($created))
-            ->response()
-            ->setStatusCode(201);
+        return $this->created(
+            new StockRequestResource($created),
+            'Permintaan stok berhasil dibuat.',
+        );
     }
 
-    public function show(int $id): StockRequestResource
+    public function show(int $id): JsonResponse
     {
-        return new StockRequestResource($this->service->findForCurrentMerchant($id));
+        return $this->success(
+            new StockRequestResource($this->service->findForCurrentMerchant($id))
+        );
     }
 
-    public function update(UpdateStockRequestRequest $request, int $id): StockRequestResource
+    public function update(UpdateStockRequestRequest $request, int $id): JsonResponse
     {
-        return new StockRequestResource(
-            $this->service->update($id, $request->validated(), $request->validated('items'))
+        return $this->success(
+            new StockRequestResource(
+                $this->service->update($id, $request->validated(), $request->validated('items'))
+            ),
+            'Draft permintaan stok berhasil diperbarui.',
         );
     }
 
@@ -79,29 +105,41 @@ class StockRequestController extends BaseController
         return response()->json(['message' => 'Permintaan stok berhasil dihapus.']);
     }
 
-    public function submit(int $id): StockRequestResource
+    public function submit(int $id): JsonResponse
     {
-        return new StockRequestResource($this->service->submit($id));
-    }
-
-    public function approve(ApproveStockRequestRequest $request, int $id): StockRequestResource
-    {
-        return new StockRequestResource(
-            $this->service->approve($id, $request->validated('approved_items'))
+        return $this->success(
+            new StockRequestResource($this->service->submit($id)),
+            'Permintaan stok berhasil diajukan.',
         );
     }
 
-    public function reject(RejectStockRequestRequest $request, int $id): StockRequestResource
+    public function approve(ApproveStockRequestRequest $request, int $id): JsonResponse
     {
-        return new StockRequestResource(
-            $this->service->reject($id, $request->validated('reason'))
+        return $this->success(
+            new StockRequestResource(
+                $this->service->approve($id, $request->validated('approved_items'))
+            ),
+            'Permintaan stok berhasil disetujui.',
         );
     }
 
-    public function cancel(CancelStockRequestRequest $request, int $id): StockRequestResource
+    public function reject(RejectStockRequestRequest $request, int $id): JsonResponse
     {
-        return new StockRequestResource(
-            $this->service->cancel($id, $request->validated('reason'))
+        return $this->success(
+            new StockRequestResource(
+                $this->service->reject($id, $request->validated('reason'))
+            ),
+            'Permintaan stok berhasil ditolak.',
+        );
+    }
+
+    public function cancel(CancelStockRequestRequest $request, int $id): JsonResponse
+    {
+        return $this->success(
+            new StockRequestResource(
+                $this->service->cancel($id, $request->validated('reason'))
+            ),
+            'Permintaan stok berhasil dibatalkan.',
         );
     }
 
@@ -114,5 +152,14 @@ class StockRequestController extends BaseController
             'data' => new StockTransferResource($transfer),
         ], 201);
     }
-}
 
+    public function convertToPurchaseRequest(ConvertStockRequestToPurchaseRequestRequest $request, int $id): JsonResponse
+    {
+        $pr = $this->service->convertToPurchaseRequest($id, $request->validated());
+
+        return response()->json([
+            'message' => 'Dokumen Purchase Request berhasil dibuat dari permintaan stok.',
+            'data' => $pr,
+        ], 201);
+    }
+}

@@ -85,6 +85,11 @@ class SalesTransaction extends BaseModel
         return $this->hasMany(SalesPayment::class)->orderBy('id');
     }
 
+    public function appliedDiscounts(): HasMany
+    {
+        return $this->hasMany(SalesTransactionDiscount::class, 'sales_transaction_id')->orderBy('id');
+    }
+
     public function creator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by');

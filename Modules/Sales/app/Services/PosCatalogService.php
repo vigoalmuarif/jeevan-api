@@ -4,11 +4,14 @@ declare(strict_types=1);
 
 namespace Modules\Sales\Services;
 
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Models\PaymentMethod;
 use Modules\Product\Models\ProductVariant;
+use Modules\Product\Models\ProductVariantUnit;
 use Modules\Product\Services\PriceResolverService;
 use Modules\Sales\Enums\SalesOrderType;
 use Modules\Sales\Enums\SalesPaymentMethod;
@@ -153,16 +156,26 @@ class PosCatalogService
             });
         }
 
+        $hasTaxSchema = Schema::hasTable('taxes') && Schema::hasColumn('products', 'tax_id');
+        $productSelect = $hasTaxSchema
+            ? 'product:id,name,track_stock,can_be_sold,is_taxable,tax_id,tax_rate'
+            : 'product:id,name,track_stock,can_be_sold,is_taxable,tax_rate';
+
+        $with = [
+            $productSelect,
+            'product.categories:id,name',
+            'product.images:id,product_id,path,sort_order',
+            'images:id,product_variant_id,path,sort_order',
+            'units' => fn ($u) => $u->where('merchant_id', $merchantId)->where('is_active', true)->orderByDesc('is_base')->orderBy('id'),
+            'units.unit:id,name,code',
+        ];
+        if ($hasTaxSchema) {
+            $with[] = 'product.tax:id,code,name,rate,type';
+        }
+
         $perPage = min(max((int) ($filters['per_page'] ?? 40), 1), 100);
         $paginator = $query
-            ->with([
-                'product:id,name,track_stock,can_be_sold,is_taxable,tax_rate',
-                'product.categories:id,name',
-                'product.images:id,product_id,path,sort_order',
-                'images:id,product_variant_id,path,sort_order',
-                'units' => fn ($u) => $u->where('merchant_id', $merchantId)->where('is_active', true)->orderByDesc('is_base')->orderBy('id'),
-                'units.unit:id,name,code',
-            ])
+            ->with($with)
             ->orderBy('product_variants.id')
             ->paginate($perPage);
 
@@ -188,6 +201,15 @@ class PosCatalogService
         $productIds = $paginator->getCollection()->pluck('product_id')->unique()->values()->all();
         $modifiersByProduct = $this->batchLoadProductModifiers($merchantId, $productIds);
 
+        // Batch-load Product Bundles & component stocks/86/prices (ZERO N+1 queries).
+        $bundlesByProduct = $this->batchLoadProductBundles(
+            merchantId: $merchantId,
+            branchId: $branchId,
+            warehouseId: $warehouseId,
+            productIds: $productIds,
+            priceListId: $priceListId,
+        );
+
         // Batch-load Quick 86 (Sold Out today) status for all variants on this page (1 query, ZERO N+1).
         $soldOutVariantMap = [];
         if (! empty($variantIds) && Schema::hasTable('branch_sold_out_items')) {
@@ -207,16 +229,23 @@ class PosCatalogService
             }
         }
 
-        $items = $paginator->getCollection()->map(function (ProductVariant $variant) use ($stocksByVariant, $resolvedPrices, $modifiersByProduct, $soldOutVariantMap) {
+        $items = $paginator->getCollection()->map(function (ProductVariant $variant) use ($stocksByVariant, $resolvedPrices, $modifiersByProduct, $bundlesByProduct, $soldOutVariantMap, $hasTaxSchema) {
             $onHand = round((float) ($stocksByVariant[$variant->id] ?? 0), 4);
             $product = $variant->product;
             $imagePath = $variant->images->first()?->path ?? $product?->images?->first()?->path;
+            $productTax = $hasTaxSchema && $product?->relationLoaded('tax') ? $product->tax : null;
+            $bundleMeta = $bundlesByProduct[(int) $variant->product_id] ?? null;
 
-            $units = $variant->units->map(function ($vu) use ($resolvedPrices) {
+            $units = $variant->units->map(function ($vu) use ($resolvedPrices, $bundleMeta) {
                 $resolved = $resolvedPrices[(int) $vu->id] ?? [
                     'price' => (float) $vu->default_price,
                     'source' => 'default_price',
                 ];
+
+                $effectivePrice = (float) $resolved['price'];
+                if ($bundleMeta !== null && ($bundleMeta['pricing_mode'] ?? '') === 'sum_minus_discount' && isset($bundleMeta['estimated_price'])) {
+                    $effectivePrice = (float) $bundleMeta['estimated_price'];
+                }
 
                 return [
                     'product_variant_unit_id' => (int) $vu->id,
@@ -227,10 +256,17 @@ class PosCatalogService
                     'is_base' => (bool) $vu->is_base,
                     'barcode' => $vu->barcode,
                     'default_price' => (float) $vu->default_price,
-                    'resolved_price' => (float) $resolved['price'],
+                    'resolved_price' => $effectivePrice,
                     'pricing_source' => $resolved['source'],
                 ];
             })->values()->all();
+
+            $isSoldOut = (bool) ($soldOutVariantMap[(int) $variant->id] ?? false);
+            if (! $isSoldOut && $bundleMeta !== null && ! empty($bundleMeta['has_sold_out_fixed_component'])) {
+                $isSoldOut = true;
+            }
+
+            $availableStock = $bundleMeta !== null ? $bundleMeta['available_stock'] : null;
 
             return [
                 'product_id' => (int) $variant->product_id,
@@ -239,14 +275,29 @@ class PosCatalogService
                 'variant_name' => $variant->name,
                 'sku' => $variant->sku,
                 'track_stock' => (bool) ($product?->track_stock ?? true),
-                'is_sold_out' => (bool) ($soldOutVariantMap[(int) $variant->id] ?? false),
+                'is_sold_out' => $isSoldOut,
                 'is_taxable' => (bool) ($product?->is_taxable ?? false),
+                'tax_id' => $hasTaxSchema && $product?->tax_id !== null ? (int) $product->tax_id : null,
+                'tax_name' => $productTax?->name,
+                'tax_type' => $productTax ? (string) $productTax->type : 'exclusive',
                 'tax_rate' => (float) ($product?->tax_rate ?? 0),
                 'on_hand_stock' => $onHand,
+                'available_stock' => $availableStock,
                 'image_url' => $imagePath ? asset('storage/'.ltrim((string) $imagePath, '/')) : null,
                 'categories' => $product?->categories?->map(fn ($c) => ['id' => (int) $c->id, 'name' => (string) $c->name])->values()->all() ?? [],
                 'units' => $units,
                 'modifier_groups' => $modifiersByProduct[(int) $variant->product_id] ?? [],
+                'bundle' => $bundleMeta !== null ? [
+                    'id' => $bundleMeta['id'],
+                    'bundle_type' => $bundleMeta['bundle_type'],
+                    'pricing_mode' => $bundleMeta['pricing_mode'],
+                    'discount_type' => $bundleMeta['discount_type'],
+                    'discount_value' => $bundleMeta['discount_value'],
+                    'available_stock' => $bundleMeta['available_stock'],
+                    'estimated_price' => $bundleMeta['estimated_price'],
+                    'fixed_items' => $bundleMeta['fixed_items'],
+                    'groups' => $bundleMeta['groups'],
+                ] : null,
             ];
         })->values()->all();
 
@@ -303,6 +354,64 @@ class PosCatalogService
     public function resolvePrice(int $variantUnitId, float $quantity, ?int $priceListId = null, ?int $branchId = null): array
     {
         return $this->priceResolver->resolve($variantUnitId, $quantity, $priceListId, $branchId);
+    }
+
+    /**
+     * Resolusi harga jual batch untuk seluruh keranjang kasir POS dalam 1 request (0 N+1).
+     *
+     * @param  array<int, array{product_variant_unit_id: int|string, quantity: float|int|string}>  $items
+     * @return array<int, array<string, mixed>>
+     */
+    public function resolvePricesBatch(array $items, ?int $priceListId = null, ?int $branchId = null): array
+    {
+        $merchantId = MerchantContext::id();
+        abort_unless($merchantId, 403, 'Merchant context is required.');
+
+        $unitIds = array_values(array_unique(array_map(
+            static fn (array $item): int => (int) $item['product_variant_unit_id'],
+            $items,
+        )));
+
+        $units = ProductVariantUnit::query()
+            ->where('merchant_id', $merchantId)
+            ->whereIn('id', $unitIds)
+            ->get()
+            ->keyBy('id');
+
+        $lines = [];
+        $lineIndexes = [];
+        foreach ($items as $idx => $item) {
+            $unitId = (int) $item['product_variant_unit_id'];
+            $unit = $units->get($unitId);
+            if (! $unit) {
+                continue;
+            }
+            $lines[$idx] = [
+                'unit' => $unit,
+                'quantity' => (float) $item['quantity'],
+            ];
+            $lineIndexes[] = $idx;
+        }
+
+        if ($lines === []) {
+            return [];
+        }
+
+        $resolved = $this->priceResolver->resolveManyForLines($lines, $priceListId, $branchId);
+
+        $output = [];
+        foreach ($lineIndexes as $idx) {
+            if (! isset($resolved[$idx])) {
+                continue;
+            }
+            $output[] = array_merge($resolved[$idx], [
+                'index' => $idx,
+                'product_variant_unit_id' => (int) $items[$idx]['product_variant_unit_id'],
+                'quantity' => (float) $items[$idx]['quantity'],
+            ]);
+        }
+
+        return $output;
     }
 
     /**
@@ -411,7 +520,7 @@ class PosCatalogService
 
         $today = now()->toDateString();
         $now = now();
-        $userId = \Illuminate\Support\Facades\Auth::guard('merchant')->id() ?? \Illuminate\Support\Facades\Auth::id();
+        $userId = Auth::guard('merchant')->id() ?? Auth::id();
 
         if ($isSoldOut) {
             $cleanReason = $reason !== null && trim($reason) !== '' ? trim($reason) : null;
@@ -522,11 +631,48 @@ class PosCatalogService
 
         $customers = $this->searchCustomers(['limit' => 30]);
 
-        $paymentMethods = array_map(fn (SalesPaymentMethod $m) => [
-            'value' => $m->value,
-            'label' => $m->label(),
-            'is_cash' => $m->isCash(),
-        ], SalesPaymentMethod::cases());
+        $paymentMethods = [];
+        if (Schema::hasTable('payment_methods')) {
+            $query = PaymentMethod::query()
+                ->where('merchant_id', $merchantId)
+                ->where('is_active', true)
+                ->whereIn('scope', ['sales', 'both']);
+
+            if (Schema::hasTable('cash_bank_accounts')) {
+                $query->with('cashBankAccount:id,name,account_type');
+            }
+
+            $masterMethods = $query
+                ->orderByDesc('is_default_sales')
+                ->orderBy('sort_order')
+                ->orderBy('name')
+                ->get();
+
+            if ($masterMethods->isNotEmpty()) {
+                $paymentMethods = $masterMethods->map(fn (PaymentMethod $pm) => [
+                    'id' => (int) $pm->id,
+                    'code' => (string) $pm->code,
+                    'value' => $pm->toSalesPaymentMethod(),
+                    'label' => (string) $pm->name,
+                    'is_cash' => $pm->isCash(),
+                    'category' => (string) $pm->category,
+                    'cash_bank_account_id' => $pm->cash_bank_account_id !== null ? (int) $pm->cash_bank_account_id : null,
+                    'cash_bank_account_name' => $pm->relationLoaded('cashBankAccount') ? $pm->cashBankAccount?->name : null,
+                    'mdr_rate' => (float) $pm->mdr_rate,
+                    'fixed_fee' => (float) $pm->fixed_fee,
+                    'requires_reference' => (bool) $pm->requires_reference,
+                    'is_default_sales' => (bool) $pm->is_default_sales,
+                ])->values()->all();
+            }
+        }
+
+        if ($paymentMethods === []) {
+            $paymentMethods = array_map(fn (SalesPaymentMethod $m) => [
+                'value' => $m->value,
+                'label' => $m->label(),
+                'is_cash' => $m->isCash(),
+            ], SalesPaymentMethod::cases());
+        }
 
         $orderTypes = array_map(fn (SalesOrderType $t) => [
             'value' => $t->value,
@@ -654,6 +800,277 @@ class PosCatalogService
                     'price_adjustment' => (float) $opt->price_adjustment,
                     'is_default' => (bool) $opt->is_default,
                 ])->values()->all(),
+            ];
+        }
+
+        return $result;
+    }
+
+    /**
+     * Batch-load active product bundles, groups, options, component stocks, Quick 86 & resolved prices (ZERO N+1).
+     *
+     * @param  array<int, int>  $productIds
+     * @return array<int, array<string, mixed>>
+     */
+    private function batchLoadProductBundles(
+        int $merchantId,
+        int $branchId,
+        int $warehouseId,
+        array $productIds,
+        ?int $priceListId = null,
+    ): array {
+        if (empty($productIds) || ! Schema::hasTable('product_bundles') || ! Schema::hasTable('product_bundle_items')) {
+            return [];
+        }
+
+        $bundles = DB::table('product_bundles')
+            ->where('merchant_id', $merchantId)
+            ->whereIn('product_id', $productIds)
+            ->where('is_active', true)
+            ->whereNull('deleted_at')
+            ->get([
+                'id',
+                'product_id',
+                'bundle_type',
+                'pricing_mode',
+                'discount_type',
+                'discount_value',
+            ]);
+
+        if ($bundles->isEmpty()) {
+            return [];
+        }
+
+        $bundleIds = $bundles->pluck('id')->map(fn ($id) => (int) $id)->all();
+
+        $groupsByBundle = Schema::hasTable('product_bundle_groups')
+            ? DB::table('product_bundle_groups')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('product_bundle_id', $bundleIds)
+                ->orderBy('sort_order')
+                ->orderBy('id')
+                ->get(['id', 'product_bundle_id', 'name', 'min_select', 'max_select', 'sort_order'])
+                ->groupBy('product_bundle_id')
+            : collect();
+
+        $rawItems = DB::table('product_bundle_items as pbi')
+            ->join('product_variant_units as pvu', 'pvu.id', '=', 'pbi.product_variant_unit_id')
+            ->join('product_variants as pv', 'pv.id', '=', 'pbi.product_variant_id')
+            ->join('products as p', 'p.id', '=', 'pv.product_id')
+            ->leftJoin('units as u', 'u.id', '=', 'pvu.unit_id')
+            ->where('pbi.merchant_id', $merchantId)
+            ->whereIn('pbi.product_bundle_id', $bundleIds)
+            ->whereNull('pvu.deleted_at')
+            ->whereNull('pv.deleted_at')
+            ->whereNull('p.deleted_at')
+            ->orderBy('pbi.sort_order')
+            ->orderBy('pbi.id')
+            ->get([
+                'pbi.id',
+                'pbi.product_bundle_id',
+                'pbi.product_bundle_group_id',
+                'pbi.product_variant_id',
+                'pbi.product_variant_unit_id',
+                'pbi.quantity',
+                'pbi.upcharge_amount',
+                'pbi.is_default',
+                'pbi.sort_order',
+                'pvu.conversion_value',
+                'pvu.default_price',
+                'pv.product_id',
+                'pv.name as variant_name',
+                'pv.sku',
+                'p.name as product_name',
+                'p.track_stock',
+                'u.name as unit_name',
+                'u.code as unit_code',
+            ]);
+
+        $componentVariantIds = $rawItems->pluck('product_variant_id')->map(fn ($id) => (int) $id)->unique()->values()->all();
+        $componentUnitIds = $rawItems->pluck('product_variant_unit_id')->map(fn ($id) => (int) $id)->unique()->values()->all();
+
+        $compStocks = empty($componentVariantIds)
+            ? collect()
+            : DB::table('warehouse_stocks')
+                ->where('merchant_id', $merchantId)
+                ->where('warehouse_id', $warehouseId)
+                ->whereIn('product_variant_id', $componentVariantIds)
+                ->pluck('quantity', 'product_variant_id');
+
+        $compSoldOut = [];
+        if (! empty($componentVariantIds) && Schema::hasTable('branch_sold_out_items')) {
+            $today = now()->toDateString();
+            $soIds = DB::table('branch_sold_out_items')
+                ->where('merchant_id', $merchantId)
+                ->where('branch_id', $branchId)
+                ->whereIn('product_variant_id', $componentVariantIds)
+                ->where(function ($q) use ($today) {
+                    $q->whereNull('sold_out_date')
+                        ->orWhere('sold_out_date', '>=', $today);
+                })
+                ->pluck('product_variant_id')
+                ->all();
+            foreach ($soIds as $sid) {
+                $compSoldOut[(int) $sid] = true;
+            }
+        }
+
+        // Komponen yang punya resep aktif tidak dibatasi oleh warehouse_stocks produk jadi
+        $recipeVariantMap = [];
+        if (! empty($componentVariantIds) && Schema::hasTable('product_recipes')) {
+            $recVarIds = DB::table('product_recipes')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('product_variant_id', $componentVariantIds)
+                ->where('is_active', true)
+                ->whereNull('deleted_at')
+                ->pluck('product_variant_id')
+                ->all();
+            foreach ($recVarIds as $rvId) {
+                $recipeVariantMap[(int) $rvId] = true;
+            }
+        }
+
+        $compUnitModels = empty($componentUnitIds)
+            ? collect()
+            : ProductVariantUnit::query()
+                ->where('merchant_id', $merchantId)
+                ->whereIn('id', $componentUnitIds)
+                ->get();
+
+        $compResolvedPrices = $compUnitModels->isEmpty()
+            ? []
+            : $this->priceResolver->resolveMany(
+                units: $compUnitModels,
+                quantity: 1.0,
+                priceListId: $priceListId,
+                branchId: $branchId,
+                skipScopeValidation: $priceListId === null,
+            );
+
+        $itemsByBundle = $rawItems->groupBy('product_bundle_id');
+
+        $formatItem = static function ($row) use ($compStocks, $compSoldOut, $compResolvedPrices): array {
+            $vid = (int) $row->product_variant_id;
+            $uid = (int) $row->product_variant_unit_id;
+            $resolvedPrice = isset($compResolvedPrices[$uid]['price'])
+                ? round((float) $compResolvedPrices[$uid]['price'], 2)
+                : round((float) $row->default_price, 2);
+
+            return [
+                'id' => (int) $row->id,
+                'product_bundle_group_id' => $row->product_bundle_group_id !== null ? (int) $row->product_bundle_group_id : null,
+                'product_id' => (int) $row->product_id,
+                'product_variant_id' => $vid,
+                'product_variant_unit_id' => $uid,
+                'product_name' => (string) $row->product_name,
+                'variant_name' => $row->variant_name,
+                'sku' => $row->sku,
+                'unit_name' => (string) ($row->unit_name ?? 'Pcs'),
+                'unit_code' => $row->unit_code,
+                'conversion_value' => round((float) $row->conversion_value, 4),
+                'quantity' => round((float) $row->quantity, 4),
+                'upcharge_amount' => round((float) $row->upcharge_amount, 2),
+                'is_default' => (bool) $row->is_default,
+                'track_stock' => (bool) $row->track_stock,
+                'on_hand_stock' => round((float) ($compStocks[$vid] ?? 0), 4),
+                'is_sold_out' => (bool) ($compSoldOut[$vid] ?? false),
+                'resolved_price' => $resolvedPrice,
+            ];
+        };
+
+        $result = [];
+        foreach ($bundles as $bundle) {
+            $bId = (int) $bundle->id;
+            $bItems = $itemsByBundle->get($bId, collect());
+            $fixedRaw = $bItems->filter(fn ($r) => $r->product_bundle_group_id === null);
+            $fixedFormatted = $fixedRaw->map($formatItem)->values()->all();
+
+            $groupsFormatted = [];
+            foreach ($groupsByBundle->get($bId, collect()) as $grp) {
+                $gId = (int) $grp->id;
+                $opts = $bItems->filter(fn ($r) => (int) ($r->product_bundle_group_id ?? 0) === $gId)
+                    ->map($formatItem)
+                    ->values()
+                    ->all();
+
+                $groupsFormatted[] = [
+                    'id' => $gId,
+                    'name' => (string) $grp->name,
+                    'min_select' => (int) $grp->min_select,
+                    'max_select' => (int) $grp->max_select,
+                    'sort_order' => (int) $grp->sort_order,
+                    'options' => $opts,
+                ];
+            }
+
+            // Hitung available_stock efektif untuk Paket Tetap berbasis komponen berstok (Retail-Aware)
+            $availableStock = null;
+            $hasSoldOutFixed = false;
+            if ((string) $bundle->bundle_type === 'fixed') {
+                $neededBaseByVariant = [];
+                foreach ($fixedFormatted as $fi) {
+                    if ($fi['is_sold_out']) {
+                        $hasSoldOutFixed = true;
+                    }
+                    if ($fi['track_stock'] && ! isset($recipeVariantMap[$fi['product_variant_id']])) {
+                        $reqBase = round((float) $fi['quantity'] * max(0.0001, (float) $fi['conversion_value']), 4);
+                        if ($reqBase > 0) {
+                            $vid = (int) $fi['product_variant_id'];
+                            $neededBaseByVariant[$vid] = round(($neededBaseByVariant[$vid] ?? 0.0) + $reqBase, 4);
+                        }
+                    }
+                }
+                if (! empty($neededBaseByVariant)) {
+                    $minPacks = null;
+                    foreach ($neededBaseByVariant as $vid => $reqBase) {
+                        $stockQty = max(0.0, (float) ($compStocks[$vid] ?? 0));
+                        $possible = floor(($stockQty + 0.0000001) / $reqBase);
+                        $minPacks = $minPacks === null ? $possible : min($minPacks, $possible);
+                    }
+                    $availableStock = (float) max(0, (int) ($minPacks ?? 0));
+                }
+            }
+
+            // Estimasi harga tampilan untuk mode sum_minus_discount
+            $estimatedPrice = null;
+            if ((string) $bundle->pricing_mode === 'sum_minus_discount') {
+                $compSum = 0.0;
+                $upchargeSum = 0.0;
+                if ((string) $bundle->bundle_type === 'fixed') {
+                    foreach ($fixedFormatted as $fi) {
+                        $compSum += $fi['resolved_price'] * $fi['quantity'];
+                    }
+                } else {
+                    foreach ($groupsFormatted as $grp) {
+                        $opts = $grp['options'];
+                        $defaults = array_values(array_filter($opts, fn (array $o) => $o['is_default']));
+                        $picked = ! empty($defaults) ? $defaults : array_slice($opts, 0, max(1, (int) $grp['min_select']));
+                        foreach (array_slice($picked, 0, max(1, (int) $grp['min_select'])) as $opt) {
+                            $compSum += $opt['resolved_price'] * $opt['quantity'];
+                            $upchargeSum += $opt['upcharge_amount'];
+                        }
+                    }
+                }
+                $discVal = (float) $bundle->discount_value;
+                $discAmt = match ((string) ($bundle->discount_type ?? '')) {
+                    'percentage' => round(min($compSum, $compSum * (min($discVal, 100.0) / 100)), 2),
+                    'fixed' => round(min($compSum, $discVal), 2),
+                    default => 0.0,
+                };
+                $estimatedPrice = round(max(0.0, $compSum - $discAmt) + $upchargeSum, 2);
+            }
+
+            $result[(int) $bundle->product_id] = [
+                'id' => $bId,
+                'bundle_type' => (string) $bundle->bundle_type,
+                'pricing_mode' => (string) $bundle->pricing_mode,
+                'discount_type' => $bundle->discount_type,
+                'discount_value' => round((float) $bundle->discount_value, 2),
+                'available_stock' => $availableStock,
+                'estimated_price' => $estimatedPrice,
+                'has_sold_out_fixed_component' => $hasSoldOutFixed,
+                'fixed_items' => $fixedFormatted,
+                'groups' => $groupsFormatted,
             ];
         }
 

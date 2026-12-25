@@ -20,7 +20,13 @@ class UpdatePurchaseInvoiceRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'branch_id' => ['nullable', 'integer', Rule::exists('branches', 'id')->where('merchant_id', MerchantContext::id())],
+            'branch_id' => [
+                'nullable', 'integer',
+                Rule::exists('branches', 'id')
+                    ->where('merchant_id', MerchantContext::id())
+                    ->where('is_active', true)
+                    ->whereNull('deleted_at'),
+            ],
             'supplier_invoice_number' => ['required', 'string', 'max:50'],
             'tax_invoice_number' => ['nullable', 'string', 'max:50'],
             'tax_invoice_date' => ['nullable', 'date'],

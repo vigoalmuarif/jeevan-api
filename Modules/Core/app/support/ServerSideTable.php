@@ -26,7 +26,7 @@ class ServerSideTable
             $filters[] = AllowedFilter::custom('search', new GlobalSearchFilter($config->searchableColumns));
         }
 
-        return QueryBuilder::for($query)
+        return QueryBuilder::for($query, $request)
             ->allowedFields(...$config->allowedFields)
             ->allowedFilters(...$filters)
             ->allowedSorts(...$config->allowedSorts)

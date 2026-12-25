@@ -6,6 +6,7 @@ namespace Modules\Sales\Services;
 
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\User\Models\User;
@@ -25,6 +26,12 @@ class PosPinService
     public function updatePin(User $user, array $payload, ?Request $request = null): array
     {
         $this->assertMerchantOwnership($user);
+
+        if (! $user->canUsePos()) {
+            throw ValidationException::withMessages([
+                'pin' => 'Hanya akun dengan peran Owner atau izin Kasir/POS yang dapat mengatur PIN POS.',
+            ]);
+        }
 
         $enabled = (bool) $payload['enabled'];
         $newPin = isset($payload['pin']) && $payload['pin'] !== '' ? (string) $payload['pin'] : null;
@@ -241,14 +248,20 @@ class PosPinService
     }
 
     /**
-     * Otorisasi tindakan sensitif POS (mis. void/pengurangan item yang sudah dikirim ke dapur)
+     * Otorisasi tindakan sensitif POS (mis. void item dapur atau override diskon di atas batas kasir)
      * menggunakan PIN 6 digit milik Owner / Manager / Supervisor pada merchant yang sama.
      *
+     * @param  array<int, string>  $requiredPermissions
      * @return User|null User supervisor yang menyetujui (atau current user jika owner & belum ada supervisor ber-PIN)
      */
-    public function authorizeSupervisorAction(int $merchantId, ?string $pin, ?User $actingUser = null): ?User
-    {
-        if (! \Illuminate\Support\Facades\Schema::hasColumn('users', 'pos_pin')) {
+    public function authorizeSupervisorAction(
+        int $merchantId,
+        ?string $pin,
+        ?User $actingUser = null,
+        array $requiredPermissions = ['sales.void', 'sales.shift.manage'],
+        string $actionLabel = 'membatalkan item yang sudah dikirim ke dapur',
+    ): ?User {
+        if (! Schema::hasColumn('users', 'pos_pin')) {
             return $actingUser;
         }
 
@@ -258,12 +271,16 @@ class PosPinService
             ->where('merchant_id', $merchantId)
             ->whereNotNull('pos_pin')
             ->get()
-            ->filter(function (User $candidate) {
+            ->filter(function (User $candidate) use ($requiredPermissions) {
                 if (method_exists($candidate, 'hasRole') && $candidate->hasRole('owner')) {
                     return true;
                 }
-                if (method_exists($candidate, 'can') && ($candidate->can('sales.void') || $candidate->can('sales.shift.manage'))) {
-                    return true;
+                if (method_exists($candidate, 'can')) {
+                    foreach ($requiredPermissions as $permission) {
+                        if ($candidate->can($permission)) {
+                            return true;
+                        }
+                    }
                 }
 
                 return false;
@@ -277,22 +294,29 @@ class PosPinService
             }
 
             throw ValidationException::withMessages([
-                'supervisor_pin' => 'PIN Supervisor tidak valid atau tidak memiliki izin otorisasi void.',
+                'supervisor_pin' => "PIN Supervisor tidak valid atau tidak memiliki izin otorisasi untuk {$actionLabel}.",
             ]);
         }
 
         // Jika sudah ada minimal 1 Owner/Supervisor yang mengatur PIN POS, PIN wajib dimasukkan.
         if ($supervisors->isNotEmpty()) {
             throw ValidationException::withMessages([
-                'supervisor_pin' => 'PIN Supervisor (6 digit) wajib dimasukkan untuk membatalkan item yang sudah dikirim ke dapur.',
+                'supervisor_pin' => "PIN Supervisor (6 digit) wajib dimasukkan untuk {$actionLabel}.",
             ]);
         }
 
-        // Fallback aman untuk cafe kecil: jika belum ada supervisor yang mengatur PIN POS,
-        // izinkan Owner / pemegang izin sales.void menyetujui langsung dengan alasan wajib.
+        // Fallback aman untuk cafe/toko kecil: jika belum ada supervisor yang mengatur PIN POS,
+        // izinkan Owner / pemegang izin terkait menyetujui langsung.
         if ($actingUser !== null && (int) $actingUser->merchant_id === $merchantId) {
-            $canSelfApprove = (method_exists($actingUser, 'hasRole') && $actingUser->hasRole('owner'))
-                || (method_exists($actingUser, 'can') && $actingUser->can('sales.void'));
+            $canSelfApprove = method_exists($actingUser, 'hasRole') && $actingUser->hasRole('owner');
+            if (! $canSelfApprove && method_exists($actingUser, 'can')) {
+                foreach ($requiredPermissions as $permission) {
+                    if ($actingUser->can($permission)) {
+                        $canSelfApprove = true;
+                        break;
+                    }
+                }
+            }
 
             if ($canSelfApprove) {
                 return $actingUser;
@@ -300,7 +324,7 @@ class PosPinService
         }
 
         throw ValidationException::withMessages([
-            'supervisor_pin' => 'Hanya Owner / Supervisor ber-PIN yang dapat menyetujui pembatalan item dapur.',
+            'supervisor_pin' => "Hanya Owner / Supervisor ber-PIN yang dapat menyetujui tindakan {$actionLabel}.",
         ]);
     }
 

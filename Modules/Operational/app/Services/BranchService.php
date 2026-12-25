@@ -5,13 +5,14 @@ namespace Modules\Operational\Services;
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
-use Modules\Operational\Models\Branch;
 use Modules\Core\Abstracts\BaseService;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Scopes\MerchantScope;
 use Modules\Core\Support\DataTableConfig;
 use Modules\Core\Support\ServerSideTable;
+use Modules\Operational\Models\Branch;
 use Spatie\QueryBuilder\AllowedFilter;
 
 class BranchService extends BaseService
@@ -24,6 +25,16 @@ class BranchService extends BaseService
 
     public function getPaginated(Request $request): LengthAwarePaginator
     {
+        $hasSystemOutletCol = Schema::hasColumn('warehouses', 'is_system_outlet');
+        $mainWarehouseCols = $hasSystemOutletCol
+            ? 'mainWarehouse:id,name,code,type,is_system_outlet'
+            : 'mainWarehouse:id,name,code,type';
+
+        $withCount = ['warehouses'];
+        if ($hasSystemOutletCol) {
+            $withCount['warehouses as physical_warehouses_count'] = fn ($q) => $q->where('warehouses.is_system_outlet', false);
+        }
+
         $config = new DataTableConfig(
             allowedFields: [
                 'id',
@@ -36,6 +47,7 @@ class BranchService extends BaseService
                 'phone',
                 'postal_code',
                 'warehouses_count',
+                'physical_warehouses_count',
                 'is_main',
                 'is_active',
                 'created_at',
@@ -47,11 +59,11 @@ class BranchService extends BaseService
             ],
             with: [
                 'region',
-                'mainWarehouse:id,name,code',
+                $mainWarehouseCols,
                 'regency:kode,nama',
                 'province:kode,nama',
             ],
-            withCount: ['warehouses'],
+            withCount: $withCount,
             allowedSorts: ['name', 'code', 'warehouses_count', 'created_at'],
             searchableColumns: ['name', 'code', 'email', 'phone', 'postal_code'],
             defaultSort: '-created_at',
@@ -69,27 +81,26 @@ class BranchService extends BaseService
             $slug = uniqueSlug('branches', $data['name']);
 
             $branch = Branch::create([
-                'merchant_id'     => MerchantContext::id(),
-                'name'            => $data['name'],
-                'slug'            => $slug,
-                'code'            => strtoupper($data['code']),
-                'email'           => $data['email'] ?? null,
-                'phone'           => $data['phone'] ?? null,
-                'region_id'       => $data['region_id'],
-                'address'         => $data['address'] ?? null,
-                'village_code'    => $data['village_code'] ?? null,
-                'district_code'   => $data['district_code'] ?? null,
-                'regency_code'    => $data['regency_code'] ?? null,
-                'province_code'   => $data['province_code'] ?? null,
-                'postal_code'     => $data['postal_code'] ?? null,
-                'receipt_header'  => $data['receipt_header'] ?? null,
-                'receipt_footer'  => $data['receipt_footer'] ?? null,
-                'is_active'       => $data['is_active'],
+                'merchant_id' => MerchantContext::id(),
+                'name' => $data['name'],
+                'slug' => $slug,
+                'code' => strtoupper($data['code']),
+                'email' => $data['email'] ?? null,
+                'phone' => $data['phone'] ?? null,
+                'region_id' => $data['region_id'],
+                'address' => $data['address'] ?? null,
+                'village_code' => $data['village_code'] ?? null,
+                'district_code' => $data['district_code'] ?? null,
+                'regency_code' => $data['regency_code'] ?? null,
+                'province_code' => $data['province_code'] ?? null,
+                'postal_code' => $data['postal_code'] ?? null,
+                'receipt_header' => $data['receipt_header'] ?? null,
+                'receipt_footer' => $data['receipt_footer'] ?? null,
+                'is_active' => $data['is_active'],
             ]);
 
             // Gudang default = stok cabang itu sendiri (pemilik: cabang ini).
-            $warehouse  = $this->warehouse->createDefaultForBranch($branch);
-       
+            $warehouse = $this->warehouse->createDefaultForBranch($branch);
 
             // Jika set sebagai main, unset branch lain
             if ($isFirst || ! empty($data['is_main'])) {
@@ -110,34 +121,49 @@ class BranchService extends BaseService
     {
         return DB::transaction(function () use ($branch, $data) {
             $branch->update([
-                'name'            => $data['name'],
-                'code'            => strtoupper($data['code']),
-                'email'           => $data['email'] ?? null,
-                'phone'           => $data['phone'] ?? null,
-                'region_id'       => $data['region_id'],
-                'address'         => $data['address'] ?? null,
-                'village_code'    => $data['village_code'] ?? null,
-                'district_code'   => $data['district_code'] ?? null,
-                'regency_code'    => $data['regency_code'] ?? null,
-                'province_code'   => $data['province_code'] ?? null,
-                'postal_code'     => $data['postal_code'] ?? null,
-                'receipt_header'  => $data['receipt_header'] ?? null,
-                'receipt_footer'  => $data['receipt_footer'] ?? null,
-                'is_active'       => $data['is_active'],
+                'name' => $data['name'],
+                'code' => strtoupper($data['code']),
+                'email' => $data['email'] ?? null,
+                'phone' => $data['phone'] ?? null,
+                'region_id' => $data['region_id'],
+                'address' => $data['address'] ?? null,
+                'village_code' => $data['village_code'] ?? null,
+                'district_code' => $data['district_code'] ?? null,
+                'regency_code' => $data['regency_code'] ?? null,
+                'province_code' => $data['province_code'] ?? null,
+                'postal_code' => $data['postal_code'] ?? null,
+                'receipt_header' => $data['receipt_header'] ?? null,
+                'receipt_footer' => $data['receipt_footer'] ?? null,
+                'is_active' => $data['is_active'],
             ]);
 
             // Update is_main jika diminta
-            if (!empty($data['is_main']) && $data['is_main']) {
+            if (! empty($data['is_main']) && $data['is_main']) {
                 $this->setAsMain($branch);
             }
 
+            // Sinkronisasi lokasi Stok Outlet bawaan cabang (nama, kontak, status, regional)
+            $systemOutlet = $this->warehouse->syncSystemOutletForBranch($branch);
+
+            $warehouseIds = (array_key_exists('warehouse_ids', $data) && is_array($data['warehouse_ids']) && $data['warehouse_ids'] !== [])
+                ? array_map('intval', $data['warehouse_ids'])
+                : $branch->warehouses()->pluck('warehouses.id')->map(fn ($id) => (int) $id)->all();
+
+            if ($systemOutlet && ! in_array((int) $systemOutlet->id, $warehouseIds, true)) {
+                array_unshift($warehouseIds, (int) $systemOutlet->id);
+            }
+
+            $primaryId = ! empty($data['primary_warehouse_id'])
+                ? (int) $data['primary_warehouse_id']
+                : ($branch->primary_warehouse_id ? (int) $branch->primary_warehouse_id : ($systemOutlet?->id));
+
             $this->syncWarehouses(
                 $branch,
-                $data['warehouse_ids'],
-                primaryId: isset($data['primary_warehouse_id']) ? (int) $data['primary_warehouse_id'] : null,
+                $warehouseIds,
+                primaryId: $primaryId,
             );
 
-            return $branch->refresh()->load('warehouses');
+            return $branch->refresh()->load(['warehouses', 'mainWarehouse']);
         });
     }
 
@@ -190,13 +216,13 @@ class BranchService extends BaseService
             ->where('bw.branch_id', '!=', $branch->id)
             ->whereNull('b.deleted_at')
             ->pluck('bw.warehouse_id')
-            ->map(fn($id) => (int) $id)
+            ->map(fn ($id) => (int) $id)
             ->unique()
             ->values();
 
         if ($ownedByAnotherBranch->isNotEmpty()) {
             throw ValidationException::withMessages([
-                'warehouse_ids' => 'Satu atau lebih gudang sudah dimiliki cabang lain: ' . $ownedByAnotherBranch->implode(', ') . '.',
+                'warehouse_ids' => 'Satu atau lebih gudang sudah dimiliki cabang lain: '.$ownedByAnotherBranch->implode(', ').'.',
             ]);
         }
 
@@ -212,7 +238,68 @@ class BranchService extends BaseService
         $this->ensureNotMainBranch($branch);
         $this->ensureNoActiveUsers($branch);
 
-        $branch->delete();
+        DB::transaction(function () use ($branch) {
+            $systemOutlet = Schema::hasColumn('warehouses', 'is_system_outlet')
+                ? $branch->warehouses()->where('warehouses.is_system_outlet', true)->first()
+                : null;
+
+            if ($systemOutlet) {
+                $this->assertSystemOutletDeletable($branch, (int) $systemOutlet->id);
+                $systemOutlet->delete();
+            }
+
+            $branch->delete();
+        });
+    }
+
+    private function assertSystemOutletDeletable(Branch $branch, int $warehouseId): void
+    {
+        $merchantId = (int) $branch->merchant_id;
+
+        if (Schema::hasTable('warehouse_stocks')) {
+            $hasStock = DB::table('warehouse_stocks')
+                ->where('merchant_id', $merchantId)
+                ->where('warehouse_id', $warehouseId)
+                ->where('quantity', '!=', 0)
+                ->exists();
+
+            if ($hasStock) {
+                throw ValidationException::withMessages([
+                    'branch' => 'Stok Outlet cabang masih memiliki saldo stok. Kosongkan atau transfer stok terlebih dahulu sebelum menghapus cabang.',
+                ]);
+            }
+        }
+
+        if (Schema::hasTable('stock_transfers')) {
+            $hasOpenTransfer = DB::table('stock_transfers')
+                ->where('merchant_id', $merchantId)
+                ->where(function ($query) use ($warehouseId) {
+                    $query->where('from_warehouse_id', $warehouseId)
+                        ->orWhere('to_warehouse_id', $warehouseId);
+                })
+                ->whereIn('status', ['draft', 'shipped'])
+                ->exists();
+
+            if ($hasOpenTransfer) {
+                throw ValidationException::withMessages([
+                    'branch' => 'Cabang masih memiliki transfer stok aktif pada Stok Outlet. Selesaikan atau batalkan transfer terlebih dahulu.',
+                ]);
+            }
+        }
+
+        if (Schema::hasTable('stock_adjustments')) {
+            $hasDraftAdjustment = DB::table('stock_adjustments')
+                ->where('merchant_id', $merchantId)
+                ->where('warehouse_id', $warehouseId)
+                ->where('status', 'draft')
+                ->exists();
+
+            if ($hasDraftAdjustment) {
+                throw ValidationException::withMessages([
+                    'branch' => 'Cabang masih memiliki stock adjustment draft pada Stok Outlet. Selesaikan atau hapus dokumen terlebih dahulu.',
+                ]);
+            }
+        }
     }
 
     // -------------------------------------------------------
@@ -223,7 +310,7 @@ class BranchService extends BaseService
     {
         // Unset semua branch main milik merchant
         Branch::withoutGlobalScope(
-            \Modules\Core\Scopes\MerchantScope::class
+            MerchantScope::class
         )
             ->where('merchant_id', MerchantContext::id())
             ->where('id', '!=', $branch->id)
@@ -247,7 +334,7 @@ class BranchService extends BaseService
 
         if ($userCount > 0) {
             throw ValidationException::withMessages([
-                'branch' => "Jangan kudeta dulu! Pilih cabang lain jadi main branch, baru yang ini bisa dihapus.",
+                'branch' => 'Jangan kudeta dulu! Pilih cabang lain jadi main branch, baru yang ini bisa dihapus.',
             ]);
         }
     }
@@ -261,7 +348,7 @@ class BranchService extends BaseService
             ->where('branch_id', $branch->id)
             ->whereNotIn('warehouse_id', $selectedIds)
             ->pluck('warehouse_id')
-            ->map(fn($id) => (int) $id)
+            ->map(fn ($id) => (int) $id)
             ->values();
 
         if ($removedIds->isEmpty()) {
@@ -306,6 +393,4 @@ class BranchService extends BaseService
             ]);
         }
     }
-
-
 }

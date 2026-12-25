@@ -1,41 +1,59 @@
 <?php
 
+declare(strict_types=1);
+
 namespace Modules\Purchase\Transformers;
 
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\JsonResource;
-use Illuminate\Support\Facades\DB;
-use Modules\Purchase\Enums\DocumentStatus;
+use Modules\Purchase\Support\Numeric;
 
 class GoodsReceiptResource extends JsonResource
 {
     public function toArray(Request $request): array
     {
-        // Hitung kuantitas retur per item yang sudah diposting
-        $returnedQuantities = DB::table('purchase_return_items as pri')
-            ->join('purchase_returns as pr', 'pr.id', '=', 'pri.purchase_return_id')
-            ->where('pr.merchant_id', $this->merchant_id)
-            ->where('pr.goods_receipt_id', $this->id)
-            ->where('pr.status', DocumentStatus::Posted->value)
-            ->whereNull('pr.deleted_at')
-            ->groupBy('pri.goods_receipt_item_id')
-            ->selectRaw('pri.goods_receipt_item_id, SUM(pri.unit_quantity) as total_returned')
-            ->pluck('total_returned', 'goods_receipt_item_id');
+        // Dibaca dari atribut yang disiapkan GoodsReceiptService::find() agar transformer bebas query SQL / N+1.
+        $returnedQuantities = $this->getAttribute('returned_quantities_by_item') ?? [];
 
-        $totalReturned = 0;
-        $remainingReturnable = 0;
+        $totalReturnedStr = '0.0000';
+        $remainingReturnableStr = '0.0000';
 
-        $items = collect($this->items ?? [])->map(function ($item) use ($returnedQuantities, &$totalReturned, &$remainingReturnable) {
-            $returnedQty = (float) ($returnedQuantities[$item->id] ?? 0);
-            $unitQty = (float) $item->unit_quantity;
-            $netQty = max(0, $unitQty - $returnedQty);
+        $items = collect($this->items ?? [])->map(function ($item) use ($returnedQuantities, &$totalReturnedStr, &$remainingReturnableStr) {
+            $returnedQtyStr = Numeric::roundHalfUp(Numeric::string($returnedQuantities[$item->id] ?? '0', '0'), 4);
+            $unitQtyStr = Numeric::roundHalfUp(Numeric::string($item->unit_quantity, '0'), 4);
+            $netQtyStr = bcsub($unitQtyStr, $returnedQtyStr, 4);
+            if (bccomp($netQtyStr, '0', 4) < 0) {
+                $netQtyStr = '0.0000';
+            }
 
-            $totalReturned += $returnedQty;
-            $remainingReturnable += $netQty;
+            $totalReturnedStr = bcadd($totalReturnedStr, $returnedQtyStr, 4);
+            $remainingReturnableStr = bcadd($remainingReturnableStr, $netQtyStr, 4);
+
+            $poItem = $item->relationLoaded('purchaseOrderItem') ? $item->purchaseOrderItem : null;
+            $poConv = $poItem ? Numeric::string($poItem->conversion_rate, '1') : '1';
+            $poHasConv = $poItem && bccomp($poConv, '0', 6) > 0;
+            $poOrderedUnit = $poItem ? Numeric::roundHalfUp(Numeric::string($poItem->unit_quantity, '0'), 4) : null;
+            $poReceivedUnit = $poHasConv
+                ? Numeric::roundHalfUp(bcdiv(Numeric::string($poItem->received_base_quantity, '0'), $poConv, 8), 4)
+                : null;
+            $poRemainingBase = $poItem
+                ? bcsub(Numeric::string($poItem->base_quantity, '0'), Numeric::string($poItem->received_base_quantity, '0'), 4)
+                : null;
+            if ($poRemainingBase !== null && bccomp($poRemainingBase, '0', 4) < 0) {
+                $poRemainingBase = '0.0000';
+            }
+            $poRemainingUnit = ($poRemainingBase !== null && $poHasConv)
+                ? Numeric::roundHalfUp(bcdiv($poRemainingBase, $poConv, 8), 4)
+                : null;
 
             return [
                 'id' => $item->id,
                 'purchase_order_item_id' => $item->purchase_order_item_id,
+                'po_ordered_unit_quantity' => $poOrderedUnit,
+                'po_received_unit_quantity' => $poReceivedUnit,
+                'po_remaining_unit_quantity' => $poRemainingUnit,
+                'po_unit_code' => $poItem && $poItem->relationLoaded('unit') ? $poItem->unit?->code : null,
+                'po_unit_price' => $poItem?->unit_price,
                 'product_variant_id' => $item->product_variant_id,
                 'product_name' => $item->productVariant?->product?->name,
                 'variant_name' => $item->productVariant?->name,
@@ -46,8 +64,8 @@ class GoodsReceiptResource extends JsonResource
                 'unit_quantity' => $item->unit_quantity,
                 'conversion_rate' => $item->conversion_rate,
                 'base_quantity' => $item->base_quantity,
-                'returned_quantity' => $returnedQty,
-                'net_quantity' => $netQty,
+                'returned_quantity' => (float) $returnedQtyStr,
+                'net_quantity' => (float) $netQtyStr,
                 'unit_price' => $item->unit_price,
                 'discount_type' => $item->discount_type?->value,
                 'discount_value' => $item->discount_value,
@@ -108,6 +126,10 @@ class GoodsReceiptResource extends JsonResource
             'warehouse_id' => $this->warehouse_id,
             'warehouse_name' => $this->warehouse?->name,
             'branch_id' => $this->branch_id,
+            'branch_name' => $this->relationLoaded('branch') ? $this->branch?->name : null,
+            'purchase_invoice_id' => $this->purchase_invoice_id,
+            'purchase_invoice_number' => $this->relationLoaded('invoice') ? $this->invoice?->document_number : null,
+            'is_invoiced' => $this->purchase_invoice_id !== null,
             'receipt_date' => $this->receipt_date?->toDateString(),
             'delivery_note_number' => $this->delivery_note_number,
             'status' => $this->status?->value,
@@ -133,8 +155,8 @@ class GoodsReceiptResource extends JsonResource
             'created_at' => $this->created_at?->toISOString(),
             'updated_at' => $this->updated_at?->toISOString(),
             'has_returns' => $returns->isNotEmpty(),
-            'total_returned_quantity' => $totalReturned,
-            'remaining_returnable_quantity' => $remainingReturnable,
+            'total_returned_quantity' => (float) $totalReturnedStr,
+            'remaining_returnable_quantity' => (float) $remainingReturnableStr,
             'returns' => $returns,
             'items' => $items,
         ];

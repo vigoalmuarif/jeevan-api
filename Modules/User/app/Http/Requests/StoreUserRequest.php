@@ -22,18 +22,19 @@ class StoreUserRequest extends FormRequest
                 'string',
                 'max:50',
                 'regex:/^[a-z0-9_\-]+$/',
-                // Unik per merchant
-                Rule::unique('users')
-                    ->where('merchant_id', MerchantContext::id()),
+                Rule::unique('users', 'username'),
             ],
             'email' => [
                 'required',
                 'email',
-                // Email unik per merchant
-                Rule::unique('users')
-                    ->where('merchant_id', MerchantContext::id()),
+                Rule::unique('users', 'email'),
             ],
-            'phone' => 'nullable|string|max:20',
+            'phone' => [
+                'nullable',
+                'string',
+                'max:20',
+                Rule::unique('users', 'phone'),
+            ],
             'password' => 'required|string|min:8|confirmed',
             'is_active' => 'nullable|boolean',
             'role' => [
@@ -48,24 +49,28 @@ class StoreUserRequest extends FormRequest
                 'nullable',
                 'array',
                 Rule::requiredIf(
-                    fn() => !$this->boolean('is_all_branches')
+                    fn () => ! $this->boolean('is_all_branches') && empty($this->input('warehouse_ids'))
                 ),
             ],
             'branch_ids.*' => 'integer|exists:branches,id',
+            'warehouse_ids' => 'nullable|array',
+            'warehouse_ids.*' => 'integer|exists:warehouses,id',
         ];
     }
 
     public function messages(): array
     {
         return [
-            'name.required'     => 'Nama wajib diisi',
+            'name.required' => 'Nama wajib diisi',
             'username.required' => 'Username wajib diisi',
-            'username.regex'    => 'Username ngga boleh ada spasi',
-            'username.unique'   => 'Username sudah digunakan',
+            'username.regex' => 'Username ngga boleh ada spasi',
+            'username.unique' => 'Username sudah digunakan',
+            'email.unique' => 'Email sudah digunakan.',
+            'phone.unique' => 'Nomor telepon sudah digunakan.',
             'password.required' => 'Password wajib diisi',
             'password.confirmed' => 'Harap konfirmasi password',
-            'role.required'     => 'Role wajib diisi',
-            'branch_ids.required' => 'Cabang wajib diisi ketika semua cabang dimatikan.',
+            'role.required' => 'Role wajib diisi',
+            'branch_ids.required' => 'Minimal pilih 1 cabang atau gudang ketika akses semua lokasi dimatikan.',
         ];
     }
 }

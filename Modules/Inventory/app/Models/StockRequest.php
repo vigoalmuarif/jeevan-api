@@ -2,7 +2,6 @@
 
 namespace Modules\Inventory\Models;
 
-use Modules\User\Models\User;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
@@ -12,6 +11,7 @@ use Modules\Core\Traits\HasAudit;
 use Modules\Inventory\Enums\StockRequestStatus;
 use Modules\Operational\Models\Branch;
 use Modules\Operational\Models\Warehouse;
+use Modules\User\Models\User;
 
 class StockRequest extends BaseModel
 {
@@ -66,7 +66,7 @@ class StockRequest extends BaseModel
 
     public function transfers(): HasMany
     {
-        return $this->hasMany(StockTransfer::class);
+        return $this->hasMany(StockTransfer::class)->orderByDesc('id');
     }
 
     public function creator(): BelongsTo

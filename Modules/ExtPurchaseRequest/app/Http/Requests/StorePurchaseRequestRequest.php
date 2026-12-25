@@ -20,7 +20,7 @@ class StorePurchaseRequestRequest extends FormRequest
             'warehouse_id' => ['required', 'integer', 'min:1'],
             'request_date' => ['required', 'date'],
             'required_date' => ['nullable', 'date', 'after_or_equal:request_date'],
-            'source' => ['nullable', 'string', 'in:manual,low_stock'],
+            'source' => ['nullable', 'string', 'in:manual,low_stock,stock_request'],
             'notes' => ['nullable', 'string', 'max:1000'],
 
             'items' => ['required', 'array', 'min:1'],

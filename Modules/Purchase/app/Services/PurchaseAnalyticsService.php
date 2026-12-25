@@ -2,7 +2,6 @@
 
 namespace Modules\Purchase\Services;
 
-use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Purchase\Enums\DocumentStatus;
@@ -66,9 +65,18 @@ class PurchaseAnalyticsService
             ->get()
             ->keyBy('supplier_id');
 
-        // 4. Posted Goods Receipts in period (with PO dates for OTIF & Lead Time)
+        // 4. Posted Goods Receipts aggregated per supplier in SQL (OTIF & Lead Time)
+        $leadTimeSumExpr = match (DB::getDriverName()) {
+            'pgsql' => 'COALESCE(SUM(CASE WHEN po.order_date IS NOT NULL AND gr.receipt_date IS NOT NULL THEN GREATEST(0, (gr.receipt_date::date - po.order_date::date)) ELSE 0 END), 0) as lead_time_days_sum',
+            'sqlite' => 'COALESCE(SUM(CASE WHEN po.order_date IS NOT NULL AND gr.receipt_date IS NOT NULL THEN MAX(0, CAST(julianday(gr.receipt_date) - julianday(po.order_date) AS INTEGER)) ELSE 0 END), 0) as lead_time_days_sum',
+            default => 'COALESCE(SUM(CASE WHEN po.order_date IS NOT NULL AND gr.receipt_date IS NOT NULL THEN GREATEST(0, DATEDIFF(gr.receipt_date, po.order_date)) ELSE 0 END), 0) as lead_time_days_sum',
+        };
+
         $grQuery = DB::table('goods_receipts as gr')
-            ->leftJoin('purchase_orders as po', 'po.id', '=', 'gr.purchase_order_id')
+            ->leftJoin('purchase_orders as po', function ($join) use ($merchantId) {
+                $join->on('po.id', '=', 'gr.purchase_order_id')
+                    ->where('po.merchant_id', '=', $merchantId);
+            })
             ->where('gr.merchant_id', $merchantId)
             ->where('gr.status', DocumentStatus::Posted->value)
             ->whereNull('gr.deleted_at');
@@ -81,14 +89,11 @@ class PurchaseAnalyticsService
         if ($branchId) {
             $grQuery->where('gr.branch_id', $branchId);
         }
-        $receipts = $grQuery->get([
-            'gr.id',
-            'gr.supplier_id',
-            'gr.receipt_date',
-            'gr.grand_total',
-            'po.order_date',
-            'po.expected_date',
-        ]);
+        $receiptsBySupplier = $grQuery
+            ->groupBy('gr.supplier_id')
+            ->selectRaw("gr.supplier_id, COUNT(*) as receipt_count, COALESCE(SUM(gr.grand_total), 0) as received_total, SUM(CASE WHEN po.expected_date IS NOT NULL AND gr.receipt_date IS NOT NULL THEN 1 ELSE 0 END) as otif_eligible, SUM(CASE WHEN po.expected_date IS NOT NULL AND gr.receipt_date IS NOT NULL AND gr.receipt_date <= po.expected_date THEN 1 ELSE 0 END) as otif_on_time, SUM(CASE WHEN po.order_date IS NOT NULL AND gr.receipt_date IS NOT NULL THEN 1 ELSE 0 END) as lead_time_count, {$leadTimeSumExpr}")
+            ->get()
+            ->keyBy('supplier_id');
 
         // 5. Posted Purchase Returns in period
         $retQuery = DB::table('purchase_returns')
@@ -113,7 +118,7 @@ class PurchaseAnalyticsService
         // Collect all involved supplier IDs
         $supplierIds = collect()
             ->merge($invoicesBySupplier->keys())
-            ->merge($receipts->pluck('supplier_id'))
+            ->merge($receiptsBySupplier->keys())
             ->merge($returnsBySupplier->keys())
             ->unique()
             ->values();
@@ -128,33 +133,17 @@ class PurchaseAnalyticsService
 
         $receiptStats = [];
         $totalReceivedAll = '0.0000';
-        foreach ($receipts as $gr) {
-            $sid = (int) $gr->supplier_id;
-            if (! isset($receiptStats[$sid])) {
-                $receiptStats[$sid] = [
-                    'receipt_count' => 0,
-                    'received_total' => '0.0000',
-                    'otif_eligible' => 0,
-                    'otif_on_time' => 0,
-                    'lead_time_days_sum' => 0,
-                    'lead_time_count' => 0,
-                ];
-            }
-            $receiptStats[$sid]['receipt_count']++;
-            $receiptStats[$sid]['received_total'] = bcadd($receiptStats[$sid]['received_total'], (string) $gr->grand_total, 4);
-            $totalReceivedAll = bcadd($totalReceivedAll, (string) $gr->grand_total, 4);
-
-            if ($gr->expected_date && $gr->receipt_date) {
-                $receiptStats[$sid]['otif_eligible']++;
-                if ((string) $gr->receipt_date <= (string) $gr->expected_date) {
-                    $receiptStats[$sid]['otif_on_time']++;
-                }
-            }
-            if ($gr->order_date && $gr->receipt_date) {
-                $days = max(0, (int) Carbon::parse($gr->order_date)->diffInDays(Carbon::parse($gr->receipt_date), false));
-                $receiptStats[$sid]['lead_time_days_sum'] += $days;
-                $receiptStats[$sid]['lead_time_count']++;
-            }
+        foreach ($receiptsBySupplier as $sid => $row) {
+            $receivedTotal = bcadd((string) ($row->received_total ?? '0'), '0', 4);
+            $totalReceivedAll = bcadd($totalReceivedAll, $receivedTotal, 4);
+            $receiptStats[(int) $sid] = [
+                'receipt_count' => (int) $row->receipt_count,
+                'received_total' => $receivedTotal,
+                'otif_eligible' => (int) ($row->otif_eligible ?? 0),
+                'otif_on_time' => (int) ($row->otif_on_time ?? 0),
+                'lead_time_days_sum' => (int) ($row->lead_time_days_sum ?? 0),
+                'lead_time_count' => (int) ($row->lead_time_count ?? 0),
+            ];
         }
 
         $totalSpendAll = '0.0000';

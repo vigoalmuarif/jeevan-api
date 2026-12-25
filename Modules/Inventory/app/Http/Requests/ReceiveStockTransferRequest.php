@@ -16,6 +16,8 @@ class ReceiveStockTransferRequest extends FormRequest
         return [
             'received' => ['nullable', 'array'],
             'received.*' => ['nullable', 'numeric', 'min:0'],
+            'received_units' => ['nullable', 'array'],
+            'received_units.*' => ['nullable', 'numeric', 'min:0'],
             'receive_notes' => ['nullable', 'string', 'max:5000'],
         ];
     }

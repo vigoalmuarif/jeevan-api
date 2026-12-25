@@ -3,8 +3,9 @@
 namespace Modules\Inventory\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
-use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Http\Request;
+use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Validation\Rule;
 use Modules\Core\Abstracts\BaseController;
 use Modules\Inventory\Http\Requests\StockAdjustmentIndexRequest;
 use Modules\Inventory\Http\Requests\StoreStockAdjustmentRequest;
@@ -13,6 +14,7 @@ use Modules\Inventory\Http\Requests\VoidStockAdjustmentRequest;
 use Modules\Inventory\Services\StockAdjustmentService;
 use Modules\Inventory\Transformers\StockAdjustmentListResource;
 use Modules\Inventory\Transformers\StockAdjustmentResource;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class StockAdjustmentController extends BaseController
 {
@@ -25,6 +27,11 @@ class StockAdjustmentController extends BaseController
         );
     }
 
+    public function summary(StockAdjustmentIndexRequest $request): JsonResponse
+    {
+        return $this->success($this->stockAdjustmentService->getSummary($request));
+    }
+
     public function options(): JsonResponse
     {
         return $this->success($this->stockAdjustmentService->getFilterOptions());
@@ -35,7 +42,7 @@ class StockAdjustmentController extends BaseController
         $validated = $request->validate([
             'search' => ['nullable', 'string', 'max:100'],
             'warehouse_id' => ['required', 'integer', 'min:1'],
-            'reason' => ['required', 'in:damaged,expired,lost,found,correction,opening_stock,other'],
+            'reason' => ['required', Rule::in(StoreStockAdjustmentRequest::VALID_REASONS)],
             'product_variant_id' => ['nullable', 'integer', 'min:1'],
             'per_page' => ['nullable', 'integer', 'min:1', 'max:50'],
         ]);
@@ -49,6 +56,16 @@ class StockAdjustmentController extends BaseController
         ));
     }
 
+    public function warehouseSnapshot(Request $request): JsonResponse
+    {
+        return $this->success($this->stockAdjustmentService->getWarehouseSnapshot($request));
+    }
+
+    public function export(StockAdjustmentIndexRequest $request): StreamedResponse
+    {
+        return $this->stockAdjustmentService->streamExportCsv($request);
+    }
+
     public function show(int $stockAdjustment): JsonResponse
     {
         return $this->success(
@@ -60,7 +77,7 @@ class StockAdjustmentController extends BaseController
     {
         return $this->created(
             new StockAdjustmentResource($this->stockAdjustmentService->create($request->validated())),
-            'Draft adjustment stok berhasil dibuat.'
+            'Draft penyesuaian stok berhasil dibuat.'
         );
     }
 
@@ -70,7 +87,7 @@ class StockAdjustmentController extends BaseController
             new StockAdjustmentResource(
                 $this->stockAdjustmentService->update($stockAdjustment, $request->validated())
             ),
-            'Draft adjustment stok berhasil diperbarui.'
+            'Draft penyesuaian stok berhasil diperbarui.'
         );
     }
 
@@ -85,7 +102,7 @@ class StockAdjustmentController extends BaseController
     {
         return $this->success(
             new StockAdjustmentResource($this->stockAdjustmentService->post($stockAdjustment)),
-            'Adjustment stok berhasil diposting.'
+            'Penyesuaian stok berhasil diposting.'
         );
     }
 
@@ -95,7 +112,7 @@ class StockAdjustmentController extends BaseController
             new StockAdjustmentResource(
                 $this->stockAdjustmentService->void($stockAdjustment, $request->validated('void_reason'))
             ),
-            'Adjustment stok berhasil dibatalkan.'
+            'Penyesuaian stok berhasil dibatalkan.'
         );
     }
 }

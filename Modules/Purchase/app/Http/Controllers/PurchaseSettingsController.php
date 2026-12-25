@@ -3,8 +3,10 @@
 namespace Modules\Purchase\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Schema;
 use Modules\Core\Abstracts\BaseController;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Models\Tax;
 use Modules\Merchant\Models\Merchant;
 use Modules\Purchase\Http\Requests\UpdatePurchaseSettingsRequest;
 use Modules\Purchase\Services\PurchaseSettingsResolver;
@@ -31,7 +33,34 @@ class PurchaseSettingsController extends BaseController
         $metadata = is_array($merchant->metadata) ? $merchant->metadata : [];
         $purchaseMeta = is_array($metadata['purchase'] ?? null) ? $metadata['purchase'] : [];
 
-        $purchaseMeta['default_tax_rate'] = (string) $validated['default_tax_rate'];
+        $defaultTaxId = isset($validated['default_tax_id']) && $validated['default_tax_id'] !== null
+            ? (int) $validated['default_tax_id']
+            : null;
+        $defaultTaxRate = (string) $validated['default_tax_rate'];
+
+        if ($defaultTaxId !== null && Schema::hasTable('taxes')) {
+            $tax = Tax::query()
+                ->where('merchant_id', $merchantId)
+                ->where('is_active', true)
+                ->whereIn('scope', ['purchase', 'both'])
+                ->find($defaultTaxId);
+
+            if ($tax) {
+                $defaultTaxRate = (string) ((float) $tax->rate);
+                Tax::query()
+                    ->where('merchant_id', $merchantId)
+                    ->where('id', '!=', $tax->id)
+                    ->where('is_default_purchase', true)
+                    ->update(['is_default_purchase' => false]);
+                if (! $tax->is_default_purchase) {
+                    $tax->is_default_purchase = true;
+                    $tax->save();
+                }
+            }
+        }
+
+        $purchaseMeta['default_tax_id'] = $defaultTaxId;
+        $purchaseMeta['default_tax_rate'] = $defaultTaxRate;
         $purchaseMeta['tax_in_cost'] = (bool) $validated['tax_in_cost'];
         $purchaseMeta['prices_include_tax'] = (bool) $validated['prices_include_tax'];
         $purchaseMeta['request_enabled'] = (bool) $validated['request_enabled'];
@@ -67,6 +96,7 @@ class PurchaseSettingsController extends BaseController
         $print = is_array(data_get($metadata, 'purchase.print')) ? data_get($metadata, 'purchase.print') : [];
 
         return [
+            'default_tax_id' => $settings->defaultTaxId,
             'default_tax_rate' => (float) $settings->defaultTaxRate,
             'tax_in_cost' => $settings->taxInCost,
             'prices_include_tax' => $settings->pricesIncludeTax,

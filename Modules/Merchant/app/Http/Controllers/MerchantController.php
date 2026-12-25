@@ -4,20 +4,21 @@ namespace Modules\Merchant\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Modules\Operational\Transformers\BranchResource;
 use Modules\Core\Abstracts\BaseController;
 use Modules\Merchant\Http\Requests\StoreMerchantRequest;
 use Modules\Merchant\Http\Requests\UpdateMerchantRequest;
-use Modules\Merchant\Transformers\MerchantResource;
 use Modules\Merchant\Models\Merchant;
 use Modules\Merchant\Services\MerchantService;
+use Modules\Merchant\Services\ModuleEntitlementService;
+use Modules\Merchant\Transformers\MerchantResource;
+use Modules\Operational\Transformers\BranchResource;
+use Modules\Permission\Services\PermissionCatalogService;
 
 class MerchantController extends BaseController
 {
     public function __construct(
         private readonly MerchantService $merchantService
-    ) {
-    }
+    ) {}
 
     public function index(Request $request): JsonResponse
     {
@@ -44,7 +45,7 @@ class MerchantController extends BaseController
     public function context(Request $request, Merchant $merchant): JsonResponse
     {
         $user = $request->user('merchant') ?? $request->user();
-        $entitlementService = app(\Modules\Merchant\Services\ModuleEntitlementService::class);
+        $entitlementService = app(ModuleEntitlementService::class);
         $entitledModules = $entitlementService->getEntitledModuleCodes($merchant);
 
         $permissions = [];
@@ -52,9 +53,11 @@ class MerchantController extends BaseController
         if ($user) {
             $roles = $user->roles()->pluck('name')->values()->all();
             $permissions = ($user->hasRole('owner') || $user->is_owner)
-                ? (app(\Modules\Permission\Services\PermissionCatalogService::class)->allNames() ?? [])
+                ? (app(PermissionCatalogService::class)->allNames() ?? [])
                 : ($user->getAllPermissions()->pluck('name')->values()->all());
         }
+
+        $activeSubscription = $merchant->activeSubscription()->with('plan')->first();
 
         $data = [
             'merchant' => [
@@ -66,6 +69,19 @@ class MerchantController extends BaseController
                 'currency' => $merchant->currency ?? 'IDR',
                 'timezone' => $merchant->timezone ?? 'Asia/Jakarta',
             ],
+            'subscription' => $activeSubscription ? [
+                'name' => $activeSubscription->plan?->name,
+                'plan_code' => $activeSubscription->plan?->code,
+                'status' => $activeSubscription->status,
+                'access_mode' => $activeSubscription->accessMode(),
+                'is_trial' => $activeSubscription->isTrial(),
+                'is_in_grace_period' => $activeSubscription->isInGracePeriod(),
+                'is_read_only' => $activeSubscription->isReadOnly(),
+                'days_remaining' => $activeSubscription->daysRemaining(),
+                'current_period_start' => $activeSubscription->current_period_start?->toIso8601String(),
+                'current_period_end' => $activeSubscription->current_period_end?->toIso8601String(),
+                'grace_period_ends_at' => $activeSubscription->gracePeriodEndsAt()?->toIso8601String(),
+            ] : null,
             'user' => $user ? [
                 'id' => $user->id,
                 'name' => $user->name,
@@ -80,7 +96,7 @@ class MerchantController extends BaseController
         return $this->success($data, 'Merchant context retrieved successfully.');
     }
 
-    public function store(StoreMerchantRequest $request, MerchantService $service ): JsonResponse
+    public function store(StoreMerchantRequest $request, MerchantService $service): JsonResponse
     {
         $result = $service->create(
             $request->validated()
@@ -88,7 +104,7 @@ class MerchantController extends BaseController
 
         $data = [
             'merchant' => new MerchantResource($result['merchant']),
-            'active_branch' => new BranchResource($result['branch'])
+            'active_branch' => new BranchResource($result['branch']),
         ];
 
         return $this->created(

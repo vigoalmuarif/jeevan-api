@@ -4,12 +4,12 @@ namespace Modules\Operational\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Modules\Core\Abstracts\BaseController;
 use Modules\Operational\Http\Requests\StoreBranchRequest;
 use Modules\Operational\Http\Requests\UpdateBranchRequest;
-use Modules\Operational\Transformers\BranchResource;
 use Modules\Operational\Models\Branch;
 use Modules\Operational\Services\BranchService;
-use Modules\Core\Abstracts\BaseController;
+use Modules\Operational\Transformers\BranchResource;
 
 class BranchController extends BaseController
 {
@@ -27,7 +27,7 @@ class BranchController extends BaseController
     public function forComboBox(Request $request): JsonResponse
     {
         $branches = Branch::select('id', 'name', 'code', 'region_id')
-            ->when(isset($request->perPage), function($q) use ($request){
+            ->when(isset($request->perPage), function ($q) use ($request) {
                 $q->limit($request->perPage);
             })
             ->get();
@@ -39,7 +39,7 @@ class BranchController extends BaseController
     {
         return $this->success(
             new BranchResource(
-                $branch->load(['village', 'district', 'regency', 'province', 'region', 'warehouses'])
+                $branch->load(['village', 'district', 'regency', 'province', 'region', 'mainWarehouse', 'warehouses'])
             )
         );
     }
@@ -48,7 +48,7 @@ class BranchController extends BaseController
     {
         return $this->success(
             new BranchResource(
-                $branch->load(['village', 'district', 'regency', 'province', 'region', 'warehouses'])
+                $branch->load(['village', 'district', 'regency', 'province', 'region', 'mainWarehouse', 'warehouses'])
             )
         );
     }

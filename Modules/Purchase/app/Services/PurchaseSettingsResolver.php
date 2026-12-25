@@ -48,6 +48,9 @@ class PurchaseSettingsResolver
             ? $rawScope
             : self::DEFAULTS['purchase.pr_product_scope'];
 
+        $rawTaxId = $this->value('purchase.default_tax_id');
+        $defaultTaxId = is_numeric($rawTaxId) && (int) $rawTaxId > 0 ? (int) $rawTaxId : null;
+
         return new PurchaseSettings(
             defaultTaxRate: Numeric::string($this->read('purchase.default_tax_rate'), self::DEFAULTS['purchase.default_tax_rate']),
             taxInCost: $this->bool($this->read('purchase.tax_in_cost')),
@@ -61,6 +64,7 @@ class PurchaseSettingsResolver
             ),
             blockInvoiceOnVarianceExceeded: $this->bool($this->read('purchase.block_invoice_on_variance_exceeded')),
             prProductScope: $prProductScope,
+            defaultTaxId: $defaultTaxId,
         );
     }
 

@@ -4,15 +4,12 @@ namespace Modules\Merchant\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
-use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Database\Eloquent\SoftDeletes;
 use Modules\Core\Abstracts\BaseModel;
+use Modules\Merchant\Services\ModuleEntitlementService;
 use Modules\Operational\Models\Branch;
-use Modules\Merchant\Models\Module;
-use Modules\Merchant\Models\Plan;
-use Modules\Merchant\Models\Subscription;
-use Modules\Merchant\Models\MerchantModule;
 use Modules\User\Models\User;
 
 class Merchant extends BaseModel
@@ -74,7 +71,7 @@ class Merchant extends BaseModel
     // Helpers
     public function hasModule(string $moduleCode): bool
     {
-        return app(\Modules\Merchant\Services\ModuleEntitlementService::class)->isEntitled($this, $moduleCode);
+        return app(ModuleEntitlementService::class)->isEntitled($this, $moduleCode);
     }
 
     public function isActive(): bool
@@ -84,11 +81,8 @@ class Merchant extends BaseModel
 
     public function isOnTrial(): bool
     {
-        $sub = $this->activeSubscription;
-
-        return $sub?->status === 'trial' && $sub?->trial_ends_at?->isFuture();
+        return $this->activeSubscription?->isTrial() ?? false;
     }
-
 
     public function industryPackages(): BelongsToMany
     {

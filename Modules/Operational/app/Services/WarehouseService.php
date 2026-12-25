@@ -4,15 +4,18 @@ namespace Modules\Operational\Services;
 
 use Illuminate\Http\Request;
 use Illuminate\Pagination\LengthAwarePaginator;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
-use Modules\Operational\Models\Warehouse;
 use Modules\Core\Abstracts\BaseService;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Core\Support\DataTableConfig;
 use Modules\Core\Support\ServerSideTable;
+use Modules\Merchant\Services\LimitResolver;
 use Modules\Operational\Models\Branch;
+use Modules\Operational\Models\Warehouse;
 use Spatie\QueryBuilder\AllowedFilter;
 
 class WarehouseService extends BaseService
@@ -34,9 +37,9 @@ class WarehouseService extends BaseService
             ],
             allowedFilters: [
                 AllowedFilter::exact('is_active'),
-                AllowedFilter::callback('branch_id', fn($query, $value) => $query->whereHas(
+                AllowedFilter::callback('branch_id', fn ($query, $value) => $query->whereHas(
                     'branches',
-                    fn($branches) => $branches->where('branches.id', $value)
+                    fn ($branches) => $branches->where('branches.id', $value)
                 )),
             ],
             with: ['branches:id,name,code', 'regions:id,name,code,type'],
@@ -45,12 +48,26 @@ class WarehouseService extends BaseService
             defaultSort: '-created_at',
         );
 
-        return ServerSideTable::paginate($this->model->newQuery(), $config, $request);
+        $query = $this->model->newQuery();
+        if (! $request->boolean('include_outlets') && Schema::hasColumn('warehouses', 'is_system_outlet')) {
+            $query->where('warehouses.is_system_outlet', false);
+        }
+
+        return ServerSideTable::paginate($query, $config, $request);
     }
 
-
-    public function getOptions(): \Illuminate\Support\Collection
+    public function getOptions(): Collection
     {
+        $hasSystemOutletCol = Schema::hasColumn('warehouses', 'is_system_outlet');
+        $columns = [
+            'w.id', 'w.name', 'w.code', 'w.type', 'w.is_active', 'wr.region_id',
+            'b.id as owner_branch_id', 'b.name as owner_branch_name', 'b.code as owner_branch_code',
+            'bw.is_primary',
+        ];
+        if ($hasSystemOutletCol) {
+            $columns[] = 'w.is_system_outlet';
+        }
+
         return DB::table('warehouses as w')
             ->leftJoin('warehouse_regions as wr', function ($join) {
                 $join->on('wr.warehouse_id', '=', 'w.id')
@@ -67,60 +84,71 @@ class WarehouseService extends BaseService
             ->where('w.merchant_id', MerchantContext::id())
             ->whereNull('w.deleted_at')
             ->orderBy('w.name')
-            ->get([
-                'w.id', 'w.name', 'w.code', 'w.is_active', 'wr.region_id',
-                'b.id as owner_branch_id', 'b.name as owner_branch_name', 'b.code as owner_branch_code',
-            ])
+            ->get($columns)
             ->groupBy('id')
-            ->map(fn($rows) => [
-                'id' => (int) $rows->first()->id,
-                'name' => $rows->first()->name,
-                'code' => $rows->first()->code,
-                'is_active' => (bool) $rows->first()->is_active,
-                'region_ids' => $rows->pluck('region_id')->filter()->map(fn($id) => (int) $id)->values()->all(),
-                'owner_branch_id' => $rows->first()->owner_branch_id ? (int) $rows->first()->owner_branch_id : null,
-                'owner_branch_name' => $rows->first()->owner_branch_name,
-                'owner_branch_code' => $rows->first()->owner_branch_code,
-            ]);
+            ->map(function ($rows) use ($hasSystemOutletCol) {
+                $first = $rows->first();
+
+                return [
+                    'id' => (int) $first->id,
+                    'name' => $first->name,
+                    'code' => $first->code,
+                    'type' => $first->type ?? 'storage',
+                    'is_system_outlet' => $hasSystemOutletCol ? (bool) ($first->is_system_outlet ?? false) : false,
+                    'is_primary' => (bool) ($first->is_primary ?? false),
+                    'is_active' => (bool) $first->is_active,
+                    'region_ids' => $rows->pluck('region_id')->filter()->map(fn ($id) => (int) $id)->values()->all(),
+                    'owner_branch_id' => $first->owner_branch_id ? (int) $first->owner_branch_id : null,
+                    'owner_branch_name' => $first->owner_branch_name,
+                    'owner_branch_code' => $first->owner_branch_code,
+                ];
+            });
     }
 
     public function create(array $data): Warehouse
     {
         return DB::transaction(function () use ($data): Warehouse {
             $merchantId = (int) MerchantContext::id();
+            $this->enforcePhysicalWarehouseLimit($merchantId);
 
-            $warehouse = Warehouse::query()->create([
+            $attributes = [
                 'merchant_id' => $merchantId,
                 'name' => $data['name'],
                 'slug' => uniqueSlug('warehouses', $data['name']),
                 'code' => strtoupper($data['code']),
+                'type' => empty($data['branch_id']) ? 'distribution_center' : 'storage',
                 'address' => $data['address'] ?? null,
                 'phone' => $data['phone'] ?? null,
                 'is_active' => $data['is_active'] ?? true,
-            ]);
+            ];
+            if (Schema::hasColumn('warehouses', 'is_system_outlet')) {
+                $attributes['is_system_outlet'] = false;
+            }
+
+            $warehouse = Warehouse::query()->create($attributes);
 
             $this->syncRegions($warehouse, $data['region_ids']);
 
-            if (!empty($data['branch_id'])) {
+            if (! empty($data['branch_id'])) {
                 $branch = Branch::where('merchant_id', $merchantId)
                     ->where('id', $data['branch_id'])
                     ->whereNull('deleted_at')
                     ->firstOrFail();
 
-                if ($branch->region_id && !in_array((int) $branch->region_id, array_map('intval', $data['region_ids']), true)) {
+                if ($branch->region_id && ! in_array((int) $branch->region_id, array_map('intval', $data['region_ids']), true)) {
                     throw ValidationException::withMessages([
-                        'region_ids' => 'Regional gudang harus mencakup regional milik cabang (' . ($branch->region?->name ?? 'Regional Cabang') . ').',
+                        'region_ids' => 'Regional gudang harus mencakup regional milik cabang ('.($branch->region?->name ?? 'Regional Cabang').').',
                     ]);
                 }
 
-                $isPrimary = !empty($data['is_primary']);
+                $isPrimary = ! empty($data['is_primary']);
                 $hasPrimary = DB::table('branch_warehouses')
                     ->where('merchant_id', $merchantId)
                     ->where('branch_id', $branch->id)
                     ->where('is_primary', true)
                     ->exists();
 
-                if (!$hasPrimary) {
+                if (! $hasPrimary) {
                     $isPrimary = true;
                 }
 
@@ -153,21 +181,32 @@ class WarehouseService extends BaseService
     public function createDefaultForBranch(Branch $branch): Warehouse
     {
         // Kepemilikan cabang disimpan pada pivot branch_warehouses.
-        $existing = $branch->warehouses()
-            ->wherePivot('is_primary', true)
-            ->first();
+        $hasSystemOutletCol = Schema::hasColumn('warehouses', 'is_system_outlet');
+        $existing = $hasSystemOutletCol
+            ? $branch->warehouses()->where('warehouses.is_system_outlet', true)->first()
+            : $branch->warehouses()->wherePivot('is_primary', true)->first();
 
         if ($existing) {
             return $existing;
         }
 
-        $warehouse = Warehouse::create([
+        $name = $this->resolveUniqueOutletName($branch);
+
+        $attributes = [
             'merchant_id' => $branch->merchant_id,   // sama dengan cabangnya, tidak boleh dari input luar
-            'slug'        => uniqueSlug('warehouses', $branch->name),
-            'code'        => $this->generateCode($branch),
-            'name'        => 'Gudang ' . $branch->name,
-            'is_active'   => true,
-        ]);
+            'slug' => $this->uniqueOutletSlug($name, (int) $branch->merchant_id),
+            'code' => $this->generateOutletCode($branch),
+            'name' => $name,
+            'type' => 'storage',
+            'address' => $branch->address,
+            'phone' => $branch->phone,
+            'is_active' => (bool) ($branch->is_active ?? true),
+        ];
+        if ($hasSystemOutletCol) {
+            $attributes['is_system_outlet'] = true;
+        }
+
+        $warehouse = Warehouse::create($attributes);
 
         if ($branch->region_id) {
             $this->syncRegions($warehouse, [(int) $branch->region_id]);
@@ -176,10 +215,62 @@ class WarehouseService extends BaseService
         return $warehouse;
     }
 
+    public function syncSystemOutletForBranch(Branch $branch): ?Warehouse
+    {
+        if (! Schema::hasColumn('warehouses', 'is_system_outlet')) {
+            return $branch->warehouses()->wherePivot('is_primary', true)->first();
+        }
+
+        $outlet = $branch->warehouses()
+            ->where('warehouses.is_system_outlet', true)
+            ->first();
+
+        if (! $outlet) {
+            return null;
+        }
+
+        $name = $this->resolveUniqueOutletName($branch, $outlet->id);
+
+        $outlet->update([
+            'name' => $name,
+            'slug' => $this->uniqueOutletSlug($name, (int) $branch->merchant_id, $outlet->id),
+            'address' => $branch->address,
+            'phone' => $branch->phone,
+            'is_active' => (bool) ($branch->is_active ?? true),
+        ]);
+
+        if ($branch->region_id) {
+            $merchantId = (int) $branch->merchant_id;
+            $outlet->regions()->sync([(int) $branch->region_id => ['merchant_id' => $merchantId]]);
+        }
+
+        return $outlet->refresh();
+    }
+
+    public function countPhysicalWarehouses(?int $merchantId = null): int
+    {
+        $merchantId ??= (int) MerchantContext::id();
+        $query = Warehouse::query()
+            ->where('merchant_id', $merchantId)
+            ->whereNull('deleted_at');
+
+        if (Schema::hasColumn('warehouses', 'is_system_outlet')) {
+            $query->where('is_system_outlet', false);
+        }
+
+        return $query->count();
+    }
+
     public function update(
         Warehouse $warehouse,
         array $data
     ): Warehouse {
+        if ($warehouse->isSystemOutlet()) {
+            throw ValidationException::withMessages([
+                'warehouse' => 'Lokasi Stok Outlet dikelola otomatis melalui menu Cabang dan tidak dapat diubah dari menu Gudang.',
+            ]);
+        }
+
         return DB::transaction(function () use ($warehouse, $data) {
             $merchantId = (int) MerchantContext::id();
 
@@ -201,14 +292,19 @@ class WarehouseService extends BaseService
                 }
             }
 
-            $warehouse->update([
-                'name'    => $data['name'],
+            $updatePayload = [
+                'name' => $data['name'],
                 'slug' => Str::slug($data['name']),
-                'code'    => strtoupper($data['code']),
+                'code' => strtoupper($data['code']),
                 'address' => $data['address'] ?? null,
-                'phone'   => $data['phone'] ?? null,
-                'is_active'  => $data['is_active'],
-            ]);
+                'phone' => $data['phone'] ?? null,
+                'is_active' => $data['is_active'],
+            ];
+            if (array_key_exists('branch_id', $data)) {
+                $updatePayload['type'] = empty($data['branch_id']) ? 'distribution_center' : 'storage';
+            }
+
+            $warehouse->update($updatePayload);
 
             $this->syncRegions($warehouse, $data['region_ids']);
 
@@ -220,7 +316,7 @@ class WarehouseService extends BaseService
                     ->first();
 
                 $newBranchId = $data['branch_id'] ? (int) $data['branch_id'] : null;
-                $isPrimary = !empty($data['is_primary']);
+                $isPrimary = ! empty($data['is_primary']);
 
                 if ($currentPivot && $currentPivot->branch_id !== $newBranchId) {
                     if ($currentPivot->is_primary) {
@@ -241,9 +337,9 @@ class WarehouseService extends BaseService
                         ->whereNull('deleted_at')
                         ->firstOrFail();
 
-                    if ($branch->region_id && !in_array((int) $branch->region_id, array_map('intval', $data['region_ids']), true)) {
+                    if ($branch->region_id && ! in_array((int) $branch->region_id, array_map('intval', $data['region_ids']), true)) {
                         throw ValidationException::withMessages([
-                            'region_ids' => 'Regional gudang harus mencakup regional milik cabang (' . ($branch->region?->name ?? 'Regional Cabang') . ').',
+                            'region_ids' => 'Regional gudang harus mencakup regional milik cabang ('.($branch->region?->name ?? 'Regional Cabang').').',
                         ]);
                     }
 
@@ -313,12 +409,18 @@ class WarehouseService extends BaseService
         }
 
         $warehouse->regions()->sync(collect($regionIds)->mapWithKeys(
-            fn(int $regionId) => [$regionId => ['merchant_id' => $merchantId]]
+            fn (int $regionId) => [$regionId => ['merchant_id' => $merchantId]]
         )->all());
     }
 
     public function delete(Warehouse $warehouse): void
     {
+        if ($warehouse->isSystemOutlet()) {
+            throw ValidationException::withMessages([
+                'warehouse' => 'Lokasi Stok Outlet dikelola otomatis melalui menu Cabang dan tidak dapat dihapus dari menu Gudang.',
+            ]);
+        }
+
         $this->ensureNotMainWarehouse($warehouse);
         $this->ensureNoInventory($warehouse);
 
@@ -375,19 +477,101 @@ class WarehouseService extends BaseService
         }
     }
 
-
-    /**
-     * Kode unik per merchant, contoh: WH-JKT01-001.
-     * Dihitung per cabang supaya urutannya tidak melompat antar cabang.
-     */
-    private function generateCode(Branch $branch): string
+    private function generateOutletCode(Branch $branch): string
     {
-        $prefix = 'WH-' . $branch->code . '-';
-        $sequence = Warehouse::withTrashed()
-            ->where('merchant_id', $branch->merchant_id)
-            ->where('code', 'like', $prefix . '%')
-            ->count() + 1;
+        $base = 'OUT-'.strtoupper($branch->code);
+        $code = $base;
+        $sequence = 2;
 
-        return sprintf('WH-%s-%03d', $branch->code, $sequence);
+        while (
+            Warehouse::withTrashed()
+                ->where('merchant_id', $branch->merchant_id)
+                ->where('code', $code)
+                ->exists()
+        ) {
+            $code = sprintf('%s-%d', $base, $sequence);
+            $sequence++;
+        }
+
+        return $code;
+    }
+
+    private function resolveUniqueOutletName(Branch $branch, ?int $ignoreWarehouseId = null): string
+    {
+        $candidates = [
+            $branch->name,
+            $branch->name.' (Outlet)',
+        ];
+
+        foreach ($candidates as $candidate) {
+            $exists = Warehouse::withTrashed()
+                ->where('merchant_id', $branch->merchant_id)
+                ->where('name', $candidate)
+                ->when($ignoreWarehouseId, fn ($q) => $q->where('id', '!=', $ignoreWarehouseId))
+                ->exists();
+
+            if (! $exists) {
+                return $candidate;
+            }
+        }
+
+        $seq = 2;
+        while (true) {
+            $candidate = sprintf('%s (Outlet %d)', $branch->name, $seq);
+            $exists = Warehouse::withTrashed()
+                ->where('merchant_id', $branch->merchant_id)
+                ->where('name', $candidate)
+                ->when($ignoreWarehouseId, fn ($q) => $q->where('id', '!=', $ignoreWarehouseId))
+                ->exists();
+
+            if (! $exists) {
+                return $candidate;
+            }
+            $seq++;
+        }
+    }
+
+    private function uniqueOutletSlug(string $name, int $merchantId, ?int $ignoreWarehouseId = null): string
+    {
+        $base = Str::slug($name) ?: 'outlet';
+        $slug = $base;
+        $suffix = 2;
+
+        while (
+            Warehouse::withTrashed()
+                ->where('merchant_id', $merchantId)
+                ->when($ignoreWarehouseId, fn ($q) => $q->where('id', '!=', $ignoreWarehouseId))
+                ->where('slug', $slug)
+                ->exists()
+        ) {
+            $slug = $base.'-'.$suffix++;
+        }
+
+        return $slug;
+    }
+
+    private function enforcePhysicalWarehouseLimit(int $merchantId): void
+    {
+        if (
+            ! Schema::hasTable('subscriptions')
+            || ! Schema::hasTable('plans')
+            || ! Schema::hasTable('plan_limits')
+        ) {
+            return;
+        }
+
+        $merchant = MerchantContext::get();
+        if (! $merchant) {
+            return;
+        }
+
+        $limit = app(LimitResolver::class)
+            ->getEffectiveLimit($merchant, 'max_warehouses');
+
+        if ($limit !== -1 && $this->countPhysicalWarehouses($merchantId) >= $limit) {
+            throw ValidationException::withMessages([
+                'warehouse' => "Batas maksimal gudang fisik paket Anda ({$limit} gudang) telah tercapai. Upgrade paket atau tambahkan add-on gudang.",
+            ]);
+        }
     }
 }

@@ -16,8 +16,10 @@ class StockRequestResource extends JsonResource
             'branch_name' => $this->branch?->name,
             'destination_warehouse_id' => $this->destination_warehouse_id,
             'destination_warehouse_name' => $this->destinationWarehouse?->name,
+            'destination_warehouse_type' => $this->destinationWarehouse?->type ?? 'storage',
             'source_warehouse_id' => $this->source_warehouse_id,
             'source_warehouse_name' => $this->sourceWarehouse?->name,
+            'source_warehouse_type' => $this->sourceWarehouse?->type ?? null,
             'request_date' => $this->request_date,
             'expected_date' => $this->expected_date,
             'status' => $this->status instanceof \BackedEnum ? $this->status->value : $this->status,
@@ -39,6 +41,15 @@ class StockRequestResource extends JsonResource
             'created_at' => $this->created_at,
             'updated_at' => $this->updated_at,
             'creator_name' => $this->creator?->name,
+            'can_convert_to_purchase_request' => (bool) ($this->can_convert_to_purchase_request ?? false),
+            'can_edit' => $this->getAttribute('can_edit'),
+            'can_delete' => $this->getAttribute('can_delete'),
+            'can_submit' => $this->getAttribute('can_submit'),
+            'can_approve' => $this->getAttribute('can_approve'),
+            'can_reject' => $this->getAttribute('can_reject'),
+            'can_cancel' => $this->getAttribute('can_cancel'),
+            'can_convert_to_transfer' => $this->getAttribute('can_convert_to_transfer'),
+            'can_create_purchase_request' => $this->getAttribute('can_create_purchase_request'),
             'items' => StockRequestItemResource::collection($this->whenLoaded('items')),
             'transfers' => $this->whenLoaded('transfers', fn () => $this->transfers->map(fn ($t) => [
                 'id' => $t->id,
@@ -46,7 +57,7 @@ class StockRequestResource extends JsonResource
                 'status' => $t->status instanceof \BackedEnum ? $t->status->value : $t->status,
                 'transfer_date' => $t->transfer_date,
             ])),
+            'purchase_requests' => $this->linked_purchase_requests ?? [],
         ];
     }
 }
-

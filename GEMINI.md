@@ -11,10 +11,10 @@ Repository ini adalah backend REST API Modular Monolith untuk Jeevan Multi-Merch
   - Traits: `BelongsToMerchant`, `BelongsToMerchantOrGlobal`, `HasAudit`, `ApiResponse`, `MerchantAwareJob`.
   - Scopes: `MerchantScope`, `MerchantOrGlobalScope`.
   - Support: `ServerSideTable`, `DataTableConfig`, `Quantity`.
-- `Modules/<ModuleName>/`: Modul fungsional vertikal (misal: `Auth`, `Merchant`, `Operational`, `Product`, `Partner`, `Inventory`, `Purchase`, `User`, `Permission`):
+- `Modules/<ModuleName>/`: Modul fungsional vertikal (`Auth`, `Core`, `ExtPurchaseRequest`, `Inventory`, `Merchant`, `Operational`, `Partner`, `Permission`, `Product`, `Purchase`, `Sales`, `User`):
   - `app/Http/Controllers/`: Thin controller, memanggil Service/Action.
   - `app/Http/Requests/`: Validasi request (`declare(strict_types=1);`, scoped unique ke `merchant_id`).
-  - `app/Services/`: Business logic, kalkulasi, `DB::transaction()`, dan `lockForUpdate()`.
+  - `app/Services/`: Business logic, kalkulasi, `DB::transaction()`, dan `lockForUpdate()`. Ikuti `DEC-06` (`DECIMAL(15, 2)` uang, `DECIMAL(15, 4)` stok, `HALF_UP`) dan `DEC-07` (pengurutan baris deterministik `product_variant_id ASC, id ASC` sebelum mutasi stok).
   - `app/Models/`: Model domain yang menggunakan `BelongsToMerchant` dan `MerchantScope`.
   - `app/Transformers/`: Eloquent API Resources untuk memformat respons data.
   - `routes/api.php`: Registrasi route endpoint modul.
@@ -62,4 +62,4 @@ Setiap pembuatan endpoint baru atau perubahan logika bisnis di `Modules/<ModuleN
 - **Run single test method:** `php artisan test --compact --filter=<method_name>`
 - **Code style fixer (dirty files):** `php vendor/bin/pint --dirty`
 - **Code style fixer (specific module):** `php vendor/bin/pint Modules/<ModuleName>`
-- **Check routes:** `php artisan route:list --path=api/v1`
+- **Check routes:** `php artisan route:list --path=api`
