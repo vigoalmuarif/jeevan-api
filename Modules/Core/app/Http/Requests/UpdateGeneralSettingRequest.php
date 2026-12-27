@@ -41,6 +41,9 @@ class UpdateGeneralSettingRequest extends FormRequest
             'fiscal_year_start_month' => ['sometimes', 'required', 'integer', 'min:1', 'max:12'],
             'currency_decimal_places' => ['sometimes', 'required', 'integer', Rule::in([0, 2])],
             'rounding_mode' => ['sometimes', 'required', 'string', Rule::in(['nearest', 'up', 'down'])],
+            'default_pricing_method' => ['sometimes', 'required', 'string', Rule::in(['markup', 'margin'])],
+            'default_pricing_percent' => ['sometimes', 'required', 'numeric', 'min:0', 'max:1000'],
+            'default_price_rounding_step' => ['sometimes', 'required', 'integer', Rule::in([0, 100, 500, 1000])],
         ];
     }
 }

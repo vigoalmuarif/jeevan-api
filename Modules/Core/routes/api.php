@@ -57,6 +57,7 @@ Route::middleware([
     Route::get('cash-bank-accounts/options', [CashBankAccountController::class, 'options']);
     Route::get('payment-methods/options', [PaymentMethodController::class, 'options']);
     Route::get('reason-codes/options', [ReasonCodeController::class, 'options']);
+    Route::get('settings/pricing-defaults', [GeneralSettingController::class, 'pricingDefaults']);
 });
 
 Route::middleware([

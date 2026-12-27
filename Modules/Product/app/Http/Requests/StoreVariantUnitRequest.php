@@ -30,6 +30,17 @@ class StoreVariantUnitRequest extends BaseFormRequest
             'barcode' => ['nullable', 'string', 'max:255', Rule::unique('product_variant_units', 'barcode')->where('merchant_id', $merchantId)->whereNull('deleted_at')],
             'cost' => ['sometimes', 'numeric', 'min:0'],
             'default_price' => ['sometimes', 'numeric', 'min:0'],
+            'variant_prices' => ['sometimes', 'array'],
+            'variant_prices.*.variant_id' => ['required', 'integer', 'distinct'],
+            'variant_prices.*.cost' => ['sometimes', 'numeric', 'min:0'],
+            'variant_prices.*.default_price' => ['sometimes', 'numeric', 'min:0'],
+            'variant_prices.*.barcode' => [
+                'nullable',
+                'string',
+                'max:255',
+                'distinct',
+                Rule::unique('product_variant_units', 'barcode')->where('merchant_id', $merchantId)->whereNull('deleted_at'),
+            ],
         ];
     }
 }

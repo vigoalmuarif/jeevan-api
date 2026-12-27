@@ -20,6 +20,11 @@ class GeneralSettingController extends BaseController
         return $this->success($this->generalSettingService->get());
     }
 
+    public function pricingDefaults(): JsonResponse
+    {
+        return $this->success($this->generalSettingService->getPricingDefaults());
+    }
+
     public function update(UpdateGeneralSettingRequest $request): JsonResponse
     {
         $updated = $this->generalSettingService->update($request->validated());

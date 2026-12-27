@@ -15,7 +15,9 @@ use Tests\TestCase;
 class ProductVariantUnitIntegrityTest extends TestCase
 {
     private Merchant $merchantA;
+
     private Merchant $merchantB;
+
     private int $additionalVariantUnitId = 2;
 
     protected function setUp(): void
@@ -198,6 +200,136 @@ class ProductVariantUnitIntegrityTest extends TestCase
         $service->update($this->additionalVariantUnitId, [
             'conversion_value' => 5,
         ]);
+    }
+
+    public function test_creates_unit_with_per_variant_prices_and_barcodes_atomically(): void
+    {
+        DB::table('units')->insert([
+            'id' => 3,
+            'merchant_id' => null,
+            'name' => 'Dus',
+            'code' => 'DUS',
+            'is_active' => true,
+        ]);
+
+        DB::table('product_variants')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'product_id' => 1,
+            'name' => '500g',
+            'sku' => 'KOPI-500',
+            'is_default' => false,
+            'is_active' => true,
+        ]);
+
+        $service = app(ProductVariantUnitService::class);
+        $created = $service->create(1, [
+            'unit_id' => 3,
+            'conversion_value' => 24,
+            'variant_prices' => [
+                [
+                    'variant_id' => 1,
+                    'cost' => 220000,
+                    'default_price' => 330000,
+                    'barcode' => '8990001110001',
+                ],
+                [
+                    'variant_id' => 2,
+                    'cost' => 410000,
+                    'default_price' => 620000,
+                    'barcode' => '8990001110002',
+                ],
+            ],
+        ]);
+
+        $this->assertEquals(24.0, (float) $created->conversion_value);
+        $this->assertEquals(220000.0, (float) $created->cost);
+        $this->assertEquals(330000.0, (float) $created->default_price);
+        $this->assertSame('8990001110001', $created->barcode);
+
+        $variant2Unit = DB::table('product_variant_units')
+            ->where('product_variant_id', 2)
+            ->where('unit_id', 3)
+            ->first();
+
+        $this->assertNotNull($variant2Unit);
+        $this->assertEquals(24.0, (float) $variant2Unit->conversion_value);
+        $this->assertEquals(410000.0, (float) $variant2Unit->cost);
+        $this->assertEquals(620000.0, (float) $variant2Unit->default_price);
+        $this->assertSame('8990001110002', $variant2Unit->barcode);
+    }
+
+    public function test_rejects_foreign_variant_id_and_duplicate_barcodes_in_variant_prices(): void
+    {
+        DB::table('units')->insert([
+            'id' => 3,
+            'merchant_id' => null,
+            'name' => 'Dus',
+            'code' => 'DUS',
+            'is_active' => true,
+        ]);
+
+        DB::table('product_variants')->insert([
+            'id' => 2,
+            'merchant_id' => 1,
+            'product_id' => 1,
+            'name' => '500g',
+            'sku' => 'KOPI-500',
+            'is_default' => false,
+            'is_active' => true,
+        ]);
+
+        // Varian milik merchant lain
+        DB::table('products')->insert([
+            'id' => 2,
+            'merchant_id' => 2,
+            'name' => 'Teh Merchant B',
+            'type' => 'product',
+            'track_stock' => true,
+            'is_active' => true,
+        ]);
+        DB::table('product_variants')->insert([
+            'id' => 99,
+            'merchant_id' => 2,
+            'product_id' => 2,
+            'name' => 'Default',
+            'sku' => 'TEH-B',
+            'is_default' => true,
+            'is_active' => true,
+        ]);
+
+        $service = app(ProductVariantUnitService::class);
+
+        try {
+            $service->create(1, [
+                'unit_id' => 3,
+                'conversion_value' => 24,
+                'variant_prices' => [
+                    ['variant_id' => 99, 'cost' => 1000, 'default_price' => 2000],
+                ],
+            ]);
+            $this->fail('Expected ValidationException for foreign variant_id.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('variant_prices.0.variant_id', $e->errors());
+        }
+
+        try {
+            $service->create(1, [
+                'unit_id' => 3,
+                'conversion_value' => 24,
+                'variant_prices' => [
+                    ['variant_id' => 1, 'cost' => 1000, 'default_price' => 2000, 'barcode' => 'DUP-123'],
+                    ['variant_id' => 2, 'cost' => 1000, 'default_price' => 2000, 'barcode' => 'DUP-123'],
+                ],
+            ]);
+            $this->fail('Expected ValidationException for duplicate barcodes.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('variant_prices.1.barcode', $e->errors());
+        }
+
+        $this->assertFalse(
+            DB::table('product_unit_conversions')->where('product_id', 1)->where('unit_id', 3)->exists()
+        );
     }
 
     private function createSchema(): void

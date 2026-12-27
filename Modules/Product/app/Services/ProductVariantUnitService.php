@@ -45,6 +45,50 @@ class ProductVariantUnitService
             $variants = $product->variants()->get(['id']);
             $variantIds = $variants->pluck('id')->all();
 
+            $variantPricesById = collect();
+            $incomingBarcodes = [];
+            if (! empty($data['variant_prices']) && is_array($data['variant_prices'])) {
+                $validVariantIdSet = array_flip($variantIds);
+                foreach ($data['variant_prices'] as $idx => $entry) {
+                    $entryVariantId = (int) ($entry['variant_id'] ?? 0);
+                    if (! isset($validVariantIdSet[$entryVariantId])) {
+                        throw ValidationException::withMessages([
+                            "variant_prices.{$idx}.variant_id" => 'Varian tidak ditemukan pada produk ini.',
+                        ]);
+                    }
+                    $barcode = isset($entry['barcode']) ? trim((string) $entry['barcode']) : '';
+                    $barcode = $barcode === '' ? null : $barcode;
+                    if ($barcode !== null) {
+                        if (isset($incomingBarcodes[$barcode])) {
+                            throw ValidationException::withMessages([
+                                "variant_prices.{$idx}.barcode" => 'Barcode tidak boleh duplikat antar varian.',
+                            ]);
+                        }
+                        $incomingBarcodes[$barcode] = $idx;
+                    }
+                    $variantPricesById->put($entryVariantId, [
+                        'cost' => $entry['cost'] ?? 0,
+                        'default_price' => $entry['default_price'] ?? 0,
+                        'barcode' => $barcode,
+                    ]);
+                }
+
+                if ($incomingBarcodes !== []) {
+                    $existingActiveBarcodes = ProductVariantUnit::query()
+                        ->where('merchant_id', $merchantId)
+                        ->whereIn('barcode', array_keys($incomingBarcodes))
+                        ->pluck('barcode')
+                        ->all();
+
+                    foreach ($existingActiveBarcodes as $usedBarcode) {
+                        $idx = $incomingBarcodes[$usedBarcode];
+                        throw ValidationException::withMessages([
+                            "variant_prices.{$idx}.barcode" => 'Barcode sudah digunakan pada satuan produk lain.',
+                        ]);
+                    }
+                }
+            }
+
             $existingByVariant = $variantIds === []
                 ? collect()
                 : ProductVariantUnit::withTrashed()
@@ -61,7 +105,7 @@ class ProductVariantUnitService
             }
 
             $siblingBarcodes = $existingByVariant
-                ->reject(fn ($existing): bool => (int) $existing->product_variant_id === (int) $variant->id || $existing->barcode === null)
+                ->reject(fn ($existing): bool => (int) $existing->product_variant_id === (int) $variant->id || $existing->barcode === null || $variantPricesById->has((int) $existing->product_variant_id))
                 ->pluck('barcode')
                 ->unique()
                 ->values()
@@ -83,10 +127,21 @@ class ProductVariantUnitService
             foreach ($variants as $productVariant) {
                 $existing = $existingByVariant->get($productVariant->id);
                 $isTarget = (int) $productVariant->id === (int) $variant->id;
+                $customEntry = $variantPricesById->get((int) $productVariant->id);
 
                 $siblingBarcode = $existing?->barcode;
-                if ($existing && ! $isTarget && $siblingBarcode !== null && isset($collidingBarcodes[$siblingBarcode])) {
+                if ($existing && ! $isTarget && $siblingBarcode !== null && (isset($collidingBarcodes[$siblingBarcode]) || isset($incomingBarcodes[$siblingBarcode]))) {
                     $siblingBarcode = null;
+                }
+
+                if ($customEntry !== null) {
+                    $resolvedBarcode = $customEntry['barcode'];
+                    $resolvedCost = $customEntry['cost'];
+                    $resolvedPrice = $customEntry['default_price'];
+                } else {
+                    $resolvedBarcode = $isTarget ? ($data['barcode'] ?? null) : $siblingBarcode;
+                    $resolvedCost = $isTarget ? ($data['cost'] ?? 0) : ($existing?->cost ?? 0);
+                    $resolvedPrice = $isTarget ? ($data['default_price'] ?? 0) : ($existing?->default_price ?? 0);
                 }
 
                 $attributes = [
@@ -94,9 +149,9 @@ class ProductVariantUnitService
                     'conversion_value' => $conversion->conversion_value,
                     'is_base' => false,
                     'is_active' => true,
-                    'barcode' => $isTarget ? ($data['barcode'] ?? null) : $siblingBarcode,
-                    'cost' => $isTarget ? ($data['cost'] ?? 0) : ($existing?->cost ?? 0),
-                    'default_price' => $isTarget ? ($data['default_price'] ?? 0) : ($existing?->default_price ?? 0),
+                    'barcode' => $resolvedBarcode,
+                    'cost' => $resolvedCost,
+                    'default_price' => $resolvedPrice,
                 ];
 
                 if ($existing) {
