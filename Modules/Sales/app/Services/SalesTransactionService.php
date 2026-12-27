@@ -129,6 +129,18 @@ class SalesTransactionService
 
         $perPage = min(max((int) ($filters['per_page'] ?? 15), 1), 100);
 
+        $sort = isset($filters['sort']) ? (string) $filters['sort'] : '';
+        if ($sort !== '') {
+            $direction = str_starts_with($sort, '-') ? 'desc' : 'asc';
+            $column = ltrim($sort, '-');
+            $allowedSortColumns = ['transaction_number', 'grand_total', 'sold_at', 'created_at'];
+            if (in_array($column, $allowedSortColumns, true)) {
+                $query->orderBy($column, $direction)->orderByDesc('id');
+
+                return $query->paginate($perPage);
+            }
+        }
+
         return $query->orderByDesc('created_at')->orderByDesc('id')->paginate($perPage);
     }
 

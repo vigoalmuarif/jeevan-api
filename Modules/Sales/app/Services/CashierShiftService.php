@@ -13,6 +13,7 @@ use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Sales\Enums\CashierShiftStatus;
 use Modules\Sales\Enums\CashMovementType;
+use Modules\Sales\Enums\SalesOrderType;
 use Modules\Sales\Enums\SalesPaymentMethod;
 use Modules\Sales\Enums\SalesReturnStatus;
 use Modules\Sales\Enums\SalesTransactionStatus;
@@ -59,6 +60,18 @@ class CashierShiftService
         }
 
         $perPage = min(max((int) ($filters['per_page'] ?? 15), 1), 100);
+
+        $sort = isset($filters['sort']) ? (string) $filters['sort'] : '';
+        if ($sort !== '') {
+            $direction = str_starts_with($sort, '-') ? 'desc' : 'asc';
+            $column = ltrim($sort, '-');
+            $allowedSortColumns = ['shift_number', 'opened_at', 'opening_cash', 'variance'];
+            if (in_array($column, $allowedSortColumns, true)) {
+                $query->orderBy($column, $direction)->orderByDesc('id');
+
+                return $query->paginate($perPage);
+            }
+        }
 
         return $query->orderByDesc('opened_at')->orderByDesc('id')->paginate($perPage);
     }
@@ -369,7 +382,7 @@ class CashierShiftService
                 ->get()
                 ->map(function ($row) use ($hasSalesChannel) {
                     $typeVal = (string) ($row->order_type ?? 'retail');
-                    $typeLabel = \Modules\Sales\Enums\SalesOrderType::tryFrom($typeVal)?->label() ?? $typeVal;
+                    $typeLabel = SalesOrderType::tryFrom($typeVal)?->label() ?? $typeVal;
                     $channel = $hasSalesChannel && ! empty($row->sales_channel) ? (string) $row->sales_channel : null;
 
                     return [
