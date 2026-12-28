@@ -145,6 +145,102 @@ class SalesTransactionService
     }
 
     /**
+     * Ringkasan KPI transaksi penjualan (omzet, jumlah selesai/void, rata-rata, total diskon) sesuai filter aktif.
+     *
+     * @param  array<string, mixed>  $filters
+     * @return array{
+     *     total_transactions: int,
+     *     completed_count: int,
+     *     voided_count: int,
+     *     total_sales: float,
+     *     average_transaction: float,
+     *     total_discount: float,
+     *     voided_amount: float
+     * }
+     */
+    public function summary(array $filters = []): array
+    {
+        $merchantId = MerchantContext::id();
+        abort_unless($merchantId, 403, 'Merchant context is required.');
+
+        $query = SalesTransaction::query()
+            ->where('merchant_id', $merchantId)
+            ->whereIn('status', [
+                SalesTransactionStatus::Completed->value,
+                SalesTransactionStatus::Voided->value,
+            ]);
+
+        if (! empty($filters['branch_id'])) {
+            $query->where('branch_id', (int) $filters['branch_id']);
+        }
+        if (! empty($filters['cashier_shift_id'])) {
+            $query->where('cashier_shift_id', (int) $filters['cashier_shift_id']);
+        }
+        if (! empty($filters['order_type']) && Schema::hasColumn('sales_transactions', 'order_type')) {
+            $query->where('order_type', (string) $filters['order_type']);
+        }
+        if (! empty($filters['sales_channel']) && Schema::hasColumn('sales_transactions', 'sales_channel')) {
+            $query->where('sales_channel', trim((string) $filters['sales_channel']));
+        }
+        if (! empty($filters['payment_method'])) {
+            $method = (string) $filters['payment_method'];
+            $query->whereHas('payments', fn ($p) => $p->where('payment_method', $method));
+        }
+        if (! empty($filters['search'])) {
+            $search = trim((string) $filters['search']);
+            $hasQueueCol = Schema::hasColumn('sales_transactions', 'queue_number');
+            $hasChannelCol = Schema::hasColumn('sales_transactions', 'sales_channel');
+            $hasRefCol = Schema::hasColumn('sales_transactions', 'channel_order_ref');
+            $query->where(function ($q) use ($search, $hasQueueCol, $hasChannelCol, $hasRefCol) {
+                $q->where('transaction_number', 'like', "%{$search}%")
+                    ->orWhere('hold_label', 'like', "%{$search}%")
+                    ->orWhereHas('customer', fn ($c) => $c->where('name', 'like', "%{$search}%"));
+                if ($hasQueueCol) {
+                    $q->orWhere('queue_number', 'like', "%{$search}%");
+                }
+                if ($hasChannelCol) {
+                    $q->orWhere('sales_channel', 'like', "%{$search}%");
+                }
+                if ($hasRefCol) {
+                    $q->orWhere('channel_order_ref', 'like', "%{$search}%");
+                }
+            });
+        }
+        if (! empty($filters['date_from'])) {
+            $query->where('created_at', '>=', Carbon::parse((string) $filters['date_from'])->startOfDay());
+        }
+        if (! empty($filters['date_to'])) {
+            $query->where('created_at', '<=', Carbon::parse((string) $filters['date_to'])->endOfDay());
+        }
+
+        $completedStatus = SalesTransactionStatus::Completed->value;
+        $voidedStatus = SalesTransactionStatus::Voided->value;
+
+        $row = $query->selectRaw(
+            'COUNT(*) as total_transactions,
+            SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) as completed_count,
+            SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) as voided_count,
+            COALESCE(SUM(CASE WHEN status = ? THEN grand_total ELSE 0 END), 0) as total_sales,
+            COALESCE(SUM(CASE WHEN status = ? THEN discount_amount ELSE 0 END), 0) as total_discount,
+            COALESCE(SUM(CASE WHEN status = ? THEN grand_total ELSE 0 END), 0) as voided_amount',
+            [$completedStatus, $voidedStatus, $completedStatus, $completedStatus, $voidedStatus]
+        )->first();
+
+        $completedCount = (int) ($row->completed_count ?? 0);
+        $totalSales = round((float) ($row->total_sales ?? 0), 2);
+
+        return [
+            'total_transactions' => (int) ($row->total_transactions ?? 0),
+            'completed_count' => $completedCount,
+            'voided_count' => (int) ($row->voided_count ?? 0),
+            'total_sales' => $totalSales,
+            'average_transaction' => $completedCount > 0 ? round($totalSales / $completedCount, 2) : 0.0,
+            'total_discount' => round((float) ($row->total_discount ?? 0), 2),
+            'voided_amount' => round((float) ($row->voided_amount ?? 0), 2),
+        ];
+    }
+
+    /**
      * Ringkasan omzet & jumlah transaksi selesai per channel (order_type + sales_channel).
      *
      * @param  array<string, mixed>  $filters

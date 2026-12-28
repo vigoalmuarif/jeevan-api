@@ -792,6 +792,85 @@ class SalesPosTest extends TestCase
         }
     }
 
+    public function test_transaction_summary_aggregates_completed_voided_and_respects_date_range_filter(): void
+    {
+        $shift = $this->shiftService->open([
+            'branch_id' => 1,
+            'user_id' => 1,
+            'opening_cash' => 100000,
+        ]);
+
+        // Recent completed transaction (today): 2 * 15000 = 30000
+        $txRecent = $this->txService->create([
+            'branch_id' => 1,
+            'cashier_shift_id' => $shift->id,
+            'items' => [
+                ['product_variant_unit_id' => 200, 'quantity' => 2],
+            ],
+            'payments' => [
+                ['payment_method' => 'cash', 'amount' => 30000],
+            ],
+        ]);
+
+        // Recent voided transaction (today): 1 * 15000 = 15000
+        $txVoided = $this->txService->create([
+            'branch_id' => 1,
+            'cashier_shift_id' => $shift->id,
+            'items' => [
+                ['product_variant_unit_id' => 200, 'quantity' => 1],
+            ],
+            'payments' => [
+                ['payment_method' => 'cash', 'amount' => 15000],
+            ],
+        ]);
+        $this->txService->void($txVoided->id, 'Salah input');
+
+        // Older completed transaction (15 days ago): outside 7-day window
+        $txOld = $this->txService->create([
+            'branch_id' => 1,
+            'cashier_shift_id' => $shift->id,
+            'items' => [
+                ['product_variant_unit_id' => 200, 'quantity' => 3],
+            ],
+            'payments' => [
+                ['payment_method' => 'cash', 'amount' => 45000],
+            ],
+        ]);
+        DB::table('sales_transactions')
+            ->where('id', $txOld->id)
+            ->update(['created_at' => now()->subDays(15), 'sold_at' => now()->subDays(15)]);
+
+        $sevenDaysAgo = now()->subDays(6)->toDateString();
+        $today = now()->toDateString();
+
+        $recentSummary = $this->txService->summary([
+            'date_from' => $sevenDaysAgo,
+            'date_to' => $today,
+        ]);
+
+        $this->assertSame(2, $recentSummary['total_transactions']);
+        $this->assertSame(1, $recentSummary['completed_count']);
+        $this->assertSame(1, $recentSummary['voided_count']);
+        $this->assertEquals(30000.0, $recentSummary['total_sales']);
+        $this->assertEquals(30000.0, $recentSummary['average_transaction']);
+        $this->assertEquals(15000.0, $recentSummary['voided_amount']);
+
+        // All-time summary includes the older transaction
+        $allSummary = $this->txService->summary([]);
+        $this->assertSame(3, $allSummary['total_transactions']);
+        $this->assertSame(2, $allSummary['completed_count']);
+        $this->assertSame(1, $allSummary['voided_count']);
+        $this->assertEquals(75000.0, $allSummary['total_sales']);
+        $this->assertEquals(37500.0, $allSummary['average_transaction']);
+
+        // Tenant isolation: Merchant B sees zero
+        MerchantContext::set($this->merchantB);
+        $merchantBSummary = $this->txService->summary([]);
+        $this->assertSame(0, $merchantBSummary['total_transactions']);
+        $this->assertEquals(0.0, $merchantBSummary['total_sales']);
+        $this->assertNotNull($txRecent->id);
+    }
+
     private function createSchema(): void
     {
         Schema::create('merchants', function (Blueprint $table) {
@@ -989,6 +1068,22 @@ class SalesPosTest extends TestCase
             $table->text('notes')->nullable();
             $table->unsignedBigInteger('created_by')->nullable();
             $table->timestamp('mutated_at')->nullable();
+            $table->timestamps();
+        });
+
+        Schema::create('cash_bank_accounts', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->string('name');
+            $table->timestamps();
+        });
+
+        Schema::create('payment_methods', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->string('name');
+            $table->string('code')->nullable();
+            $table->boolean('is_active')->default(true);
             $table->timestamps();
         });
 

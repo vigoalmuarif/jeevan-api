@@ -33,6 +33,7 @@ class SalesTransactionController extends Controller
                 'total' => $paginator->total(),
                 'last_page' => $paginator->lastPage(),
             ],
+            'summary' => $this->transactionService->summary($filters),
             'channel_summary' => $this->transactionService->channelSummary($filters),
         ]);
     }

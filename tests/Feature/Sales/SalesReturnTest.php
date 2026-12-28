@@ -22,8 +22,11 @@ use Tests\TestCase;
 class SalesReturnTest extends TestCase
 {
     private Merchant $merchantA;
+
     private Merchant $merchantB;
+
     private SalesReturnService $returnService;
+
     private CashierShiftService $shiftService;
 
     protected function setUp(): void
@@ -203,8 +206,8 @@ class SalesReturnTest extends TestCase
             ],
         ]);
 
-        $numberService = new SalesDocumentNumberService();
-        $this->returnService = new SalesReturnService($numberService, new StockService());
+        $numberService = new SalesDocumentNumberService;
+        $this->returnService = new SalesReturnService($numberService, new StockService);
         $this->shiftService = new CashierShiftService($numberService);
     }
 
@@ -390,6 +393,78 @@ class SalesReturnTest extends TestCase
         // Expected cash: 230.000 - 17.000 - 20.000 = 193.000
         $shift4 = $this->shiftService->show(1);
         $this->assertEquals(193000.0, (float) $shift4['summary']['expected_cash']);
+    }
+
+    public function test_return_summary_and_date_range_filter_respect_period_and_merchant_isolation(): void
+    {
+        // Return 1 (today, completed refund): 1 Kopi Susu = 20.000
+        $retToday = $this->returnService->create([
+            'sales_transaction_id' => 1,
+            'cashier_shift_id' => 1,
+            'return_type' => 'refund',
+            'refund_method' => 'cash',
+            'reason' => 'Retur bulan berjalan',
+            'items' => [['sales_transaction_item_id' => 1, 'quantity' => 1, 'restock' => true]],
+        ]);
+
+        // Return 2 (today, voided): 1 Roti Bakar = 15.000
+        $retVoided = $this->returnService->create([
+            'sales_transaction_id' => 1,
+            'cashier_shift_id' => 1,
+            'return_type' => 'refund',
+            'refund_method' => 'cash',
+            'reason' => 'Retur yang dibatalkan',
+            'items' => [['sales_transaction_item_id' => 2, 'quantity' => 1, 'restock' => true]],
+        ]);
+        $this->returnService->void($retVoided->id, 'Batal retur');
+
+        // Return 3 (previous month, completed exchange): 1 Kopi Susu = 20.000, tukar 1 Roti Bakar = 15.000
+        $retLastMonth = $this->returnService->create([
+            'sales_transaction_id' => 1,
+            'cashier_shift_id' => 1,
+            'return_type' => 'exchange',
+            'refund_method' => 'cash',
+            'reason' => 'Retur bulan lalu',
+            'items' => [['sales_transaction_item_id' => 1, 'quantity' => 1, 'restock' => true]],
+            'exchange_items' => [['product_variant_unit_id' => 2, 'quantity' => 1]],
+        ]);
+        $prevMonthDate = now()->subMonth()->startOfMonth()->addDays(5);
+        DB::table('sales_returns')
+            ->where('id', $retLastMonth->id)
+            ->update(['returned_at' => $prevMonthDate, 'created_at' => $prevMonthDate]);
+
+        $monthStart = now()->startOfMonth()->toDateString();
+        $today = now()->toDateString();
+
+        $currentMonthList = $this->returnService->list([
+            'filter' => ['date_from' => $monthStart, 'date_to' => $today],
+        ]);
+        $this->assertSame(2, $currentMonthList->total());
+
+        $currentMonthSummary = $this->returnService->summary([
+            'filter' => ['date_from' => $monthStart, 'date_to' => $today],
+        ]);
+        $this->assertSame(2, $currentMonthSummary['total_returns']);
+        $this->assertSame(1, $currentMonthSummary['completed_count']);
+        $this->assertSame(1, $currentMonthSummary['voided_count']);
+        $this->assertSame(1, $currentMonthSummary['refund_count']);
+        $this->assertSame(0, $currentMonthSummary['exchange_count']);
+        $this->assertEquals(20000.0, $currentMonthSummary['total_refund']);
+        $this->assertEquals(15000.0, $currentMonthSummary['voided_amount']);
+
+        $allSummary = $this->returnService->summary([]);
+        $this->assertSame(3, $allSummary['total_returns']);
+        $this->assertSame(2, $allSummary['completed_count']);
+        $this->assertSame(1, $allSummary['exchange_count']);
+        $this->assertEquals(40000.0, $allSummary['total_refund']);
+        $this->assertEquals(15000.0, $allSummary['total_exchange']);
+
+        // Cross-merchant isolation
+        MerchantContext::set($this->merchantB);
+        $merchantBSummary = $this->returnService->summary([]);
+        $this->assertSame(0, $merchantBSummary['total_returns']);
+        $this->assertEquals(0.0, $merchantBSummary['total_refund']);
+        $this->assertNotNull($retToday->id);
     }
 
     private function createSchema(): void

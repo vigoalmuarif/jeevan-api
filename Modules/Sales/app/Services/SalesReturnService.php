@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Modules\Sales\Services;
 
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -41,13 +43,6 @@ class SalesReturnService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
-        $filter = is_array($params['filter'] ?? null) ? $params['filter'] : [];
-        $search = trim((string) ($filter['search'] ?? $params['search'] ?? ''));
-        $status = (string) ($filter['status'] ?? $params['status'] ?? '');
-        $returnType = (string) ($filter['return_type'] ?? $params['return_type'] ?? '');
-        $branchId = $filter['branch_id'] ?? $params['branch_id'] ?? null;
-        $refundMethod = (string) ($filter['refund_method'] ?? $params['refund_method'] ?? '');
-
         $query = SalesReturn::query()
             ->where('merchant_id', $merchantId)
             ->with([
@@ -60,31 +55,7 @@ class SalesReturnService
             ])
             ->withCount(['items', 'exchangeItems']);
 
-        if ($status !== '') {
-            $query->where('status', $status);
-        }
-
-        if ($returnType !== '') {
-            $query->where('return_type', $returnType);
-        }
-
-        if ($branchId !== null && $branchId !== '') {
-            $query->where('branch_id', (int) $branchId);
-        }
-
-        if ($refundMethod !== '') {
-            $query->where('refund_method', $refundMethod);
-        }
-
-        if ($search !== '') {
-            $like = '%'.mb_strtolower($search).'%';
-            $query->where(function ($q) use ($like) {
-                $q->whereRaw('LOWER(return_number) LIKE ?', [$like])
-                    ->orWhereRaw('LOWER(reason) LIKE ?', [$like])
-                    ->orWhereHas('transaction', fn ($t) => $t->whereRaw('LOWER(transaction_number) LIKE ?', [$like]))
-                    ->orWhereHas('customer', fn ($c) => $c->whereRaw('LOWER(name) LIKE ?', [$like]));
-            });
-        }
+        $this->applyListFilters($query, $params, includeStatus: true);
 
         $sortParam = (string) ($params['sort'] ?? '-returned_at');
         $direction = str_starts_with($sortParam, '-') ? 'desc' : 'asc';
@@ -100,6 +71,108 @@ class SalesReturnService
         $perPage = min(max((int) ($params['per_page'] ?? 15), 1), 100);
 
         return $query->paginate($perPage);
+    }
+
+    /**
+     * Ringkasan KPI retur penjualan sesuai filter aktif.
+     *
+     * @param  array<string, mixed>  $params
+     * @return array{
+     *     total_returns: int,
+     *     completed_count: int,
+     *     voided_count: int,
+     *     refund_count: int,
+     *     exchange_count: int,
+     *     total_refund: float,
+     *     total_exchange: float,
+     *     voided_amount: float
+     * }
+     */
+    public function summary(array $params = []): array
+    {
+        $merchantId = MerchantContext::id();
+        abort_unless($merchantId, 403, 'Merchant context is required.');
+
+        $query = SalesReturn::query()->where('merchant_id', $merchantId);
+        $this->applyListFilters($query, $params, includeStatus: false);
+
+        $completed = SalesReturnStatus::Completed->value;
+        $voided = SalesReturnStatus::Voided->value;
+        $refundType = SalesReturnType::Refund->value;
+        $exchangeType = SalesReturnType::Exchange->value;
+
+        $row = $query->selectRaw(
+            'COUNT(*) as total_returns,
+            SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) as completed_count,
+            SUM(CASE WHEN status = ? THEN 1 ELSE 0 END) as voided_count,
+            SUM(CASE WHEN status = ? AND return_type = ? THEN 1 ELSE 0 END) as refund_count,
+            SUM(CASE WHEN status = ? AND return_type = ? THEN 1 ELSE 0 END) as exchange_count,
+            COALESCE(SUM(CASE WHEN status = ? THEN total_refund ELSE 0 END), 0) as total_refund,
+            COALESCE(SUM(CASE WHEN status = ? THEN exchange_total ELSE 0 END), 0) as total_exchange,
+            COALESCE(SUM(CASE WHEN status = ? THEN total_refund ELSE 0 END), 0) as voided_amount',
+            [$completed, $voided, $completed, $refundType, $completed, $exchangeType, $completed, $completed, $voided]
+        )->first();
+
+        return [
+            'total_returns' => (int) ($row->total_returns ?? 0),
+            'completed_count' => (int) ($row->completed_count ?? 0),
+            'voided_count' => (int) ($row->voided_count ?? 0),
+            'refund_count' => (int) ($row->refund_count ?? 0),
+            'exchange_count' => (int) ($row->exchange_count ?? 0),
+            'total_refund' => round((float) ($row->total_refund ?? 0), 2),
+            'total_exchange' => round((float) ($row->total_exchange ?? 0), 2),
+            'voided_amount' => round((float) ($row->voided_amount ?? 0), 2),
+        ];
+    }
+
+    /**
+     * @param  Builder<SalesReturn>  $query
+     * @param  array<string, mixed>  $params
+     */
+    private function applyListFilters(Builder $query, array $params, bool $includeStatus = true): void
+    {
+        $filter = is_array($params['filter'] ?? null) ? $params['filter'] : [];
+        $search = trim((string) ($filter['search'] ?? $params['search'] ?? ''));
+        $status = (string) ($filter['status'] ?? $params['status'] ?? '');
+        $returnType = (string) ($filter['return_type'] ?? $params['return_type'] ?? '');
+        $branchId = $filter['branch_id'] ?? $params['branch_id'] ?? null;
+        $refundMethod = (string) ($filter['refund_method'] ?? $params['refund_method'] ?? '');
+        $dateFrom = trim((string) ($filter['date_from'] ?? $params['date_from'] ?? ''));
+        $dateTo = trim((string) ($filter['date_to'] ?? $params['date_to'] ?? ''));
+
+        if ($includeStatus && $status !== '') {
+            $query->where('status', $status);
+        }
+
+        if ($returnType !== '') {
+            $query->where('return_type', $returnType);
+        }
+
+        if ($branchId !== null && $branchId !== '') {
+            $query->where('branch_id', (int) $branchId);
+        }
+
+        if ($refundMethod !== '') {
+            $query->where('refund_method', $refundMethod);
+        }
+
+        if ($dateFrom !== '') {
+            $query->where('returned_at', '>=', Carbon::parse($dateFrom)->startOfDay());
+        }
+
+        if ($dateTo !== '') {
+            $query->where('returned_at', '<=', Carbon::parse($dateTo)->endOfDay());
+        }
+
+        if ($search !== '') {
+            $like = '%'.mb_strtolower($search).'%';
+            $query->where(function ($q) use ($like) {
+                $q->whereRaw('LOWER(return_number) LIKE ?', [$like])
+                    ->orWhereRaw('LOWER(reason) LIKE ?', [$like])
+                    ->orWhereHas('transaction', fn ($t) => $t->whereRaw('LOWER(transaction_number) LIKE ?', [$like]))
+                    ->orWhereHas('customer', fn ($c) => $c->whereRaw('LOWER(name) LIKE ?', [$like]));
+            });
+        }
     }
 
     public function show(int $id): SalesReturn

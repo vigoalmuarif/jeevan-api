@@ -23,7 +23,8 @@ class SalesReturnController extends Controller
 
     public function index(Request $request): JsonResponse
     {
-        $paginator = $this->returnService->list($request->all());
+        $params = $request->all();
+        $paginator = $this->returnService->list($params);
 
         return response()->json([
             'data' => SalesReturnResource::collection($paginator->getCollection())->resolve(),
@@ -33,6 +34,7 @@ class SalesReturnController extends Controller
                 'total' => $paginator->total(),
                 'last_page' => $paginator->lastPage(),
             ],
+            'summary' => $this->returnService->summary($params),
         ]);
     }
 
