@@ -9,9 +9,11 @@ use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Modules\Core\Enums\CashTransactionType;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Core\Models\CashBankAccount;
 use Modules\Core\Models\PaymentMethod as MasterPaymentMethod;
+use Modules\Core\Services\CashLedgerService;
 use Modules\Core\Support\DataTableConfig;
 use Modules\Core\Support\ServerSideTable;
 use Modules\Purchase\Enums\DocumentStatus;
@@ -47,6 +49,7 @@ class PurchasePaymentService
     public function __construct(
         private readonly PurchaseDocumentNumberService $numbers,
         private readonly SupplierCreditService $supplierCredits,
+        private readonly CashLedgerService $cashLedger,
     ) {}
 
     // -------------------------------------------------------
@@ -336,6 +339,25 @@ class PurchasePaymentService
                 );
             }
 
+            // Catat mutasi kas keluar ke ledger Kas & Bank bila pembayaran terikat ke akun kas/bank (bukan non-kas)
+            if (
+                $cashBankAccountId
+                && ! in_array($payment->payment_method, [PaymentMethod::DebitNote, PaymentMethod::SupplierCredit], true)
+                && Schema::hasTable('cash_transactions')
+            ) {
+                $this->cashLedger->recordMutation(
+                    accountId: (int) $cashBankAccountId,
+                    direction: 'out',
+                    type: CashTransactionType::PurchasePayment,
+                    amount: (float) $total,
+                    category: 'Pembayaran Pembelian',
+                    description: "Pembayaran faktur pembelian {$payment->document_number}",
+                    referenceType: 'purchase_payment',
+                    referenceId: (int) $payment->id,
+                    referenceNumber: (string) $payment->document_number,
+                );
+            }
+
             return $payment->load('allocations');
         });
     }
@@ -402,6 +424,11 @@ class PurchasePaymentService
                     notes: "Pengembalian saldo kredit dari void pembayaran {$payment->document_number}: {$reason}",
                     mutatedAt: now(),
                 );
+            }
+
+            // Balikkan mutasi kas/bank bila pembayaran sebelumnya tercatat di ledger Kas & Bank
+            if (Schema::hasTable('cash_transactions')) {
+                $this->cashLedger->reverseByReference('purchase_payment', (int) $payment->id, $reason);
             }
 
             $payment->forceFill([

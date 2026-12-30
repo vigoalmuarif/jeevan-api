@@ -6,6 +6,7 @@ use Illuminate\Http\Resources\Json\JsonResource;
 use Modules\Merchant\Transformers\MerchantResource;
 use Modules\Operational\Transformers\BranchResource;
 use Modules\Permission\Transformers\RoleResource;
+use Modules\User\Services\SingleSessionService;
 
 class UserResource extends JsonResource
 {
@@ -49,6 +50,9 @@ class UserResource extends JsonResource
                     fn () => new BranchResource($this->merchant->main_branch))
                 : $this->whenLoaded('currentActiveBranch',
                     fn () => $this->currentActiveBranch ? new BranchResource($this->currentActiveBranch) : null),
+            'has_active_session' => SingleSessionService::hasLiveSession($this->active_session_id ?? null),
+            'active_session_started_at' => $this->active_session_started_at?->toISOString(),
+            'active_session_ip' => $this->active_session_ip ?? null,
             'last_login_at' => $this->last_login_at?->toISOString(),
             'created_at' => $this->created_at?->toISOString(),
             'updated_at' => $this->updated_at?->toISOString(),

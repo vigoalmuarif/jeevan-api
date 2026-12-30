@@ -21,6 +21,12 @@ class CashierShiftResource extends JsonResource
                 'id' => (int) $this->branch->id,
                 'name' => (string) $this->branch->name,
             ] : null),
+            'pos_device_id' => $this->pos_device_id ? (int) $this->pos_device_id : null,
+            'pos_device' => $this->whenLoaded('posDevice', fn () => $this->posDevice ? [
+                'id' => (int) $this->posDevice->id,
+                'code' => (string) $this->posDevice->code,
+                'name' => (string) $this->posDevice->name,
+            ] : null),
             'user_id' => (int) $this->user_id,
             'user' => $this->whenLoaded('user', fn () => $this->user ? [
                 'id' => (int) $this->user->id,

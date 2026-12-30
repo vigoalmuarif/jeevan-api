@@ -6,6 +6,7 @@ use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Middleware\SubstituteBindings;
+use Modules\Auth\Http\Middleware\EnsureSingleActiveSession;
 use Modules\Merchant\Http\Middleware\CheckMerchantActive;
 use Modules\Merchant\Http\Middleware\CheckModuleAccess;
 use Modules\Merchant\Http\Middleware\ResolveMerchant;
@@ -13,6 +14,8 @@ use Modules\Operational\Http\Middleware\ResolveBranch;
 use Modules\Purchase\Exceptions\PurchaseCalculationException;
 use Modules\Purchase\Exceptions\PurchaseRuleException;
 use Modules\Sales\Http\Middleware\EnsurePosPinUnlocked;
+use Modules\Sales\Http\Middleware\EnsureRegisteredPosDevice;
+use Modules\Sales\Services\PosDeviceResolver;
 use Spatie\Permission\Middleware\PermissionMiddleware;
 use Spatie\Permission\Middleware\RoleMiddleware;
 use Spatie\Permission\Middleware\RoleOrPermissionMiddleware;
@@ -28,12 +31,16 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->statefulApi();
+        $middleware->encryptCookies(except: [PosDeviceResolver::COOKIE_NAME]);
+        $middleware->appendToGroup('api', EnsureSingleActiveSession::class);
 
         $middleware->priority([
             Authenticate::class,
+            EnsureSingleActiveSession::class,
             ResolveMerchant::class,
             CheckMerchantActive::class,
             ResolveBranch::class,
+            EnsureRegisteredPosDevice::class,
             SubstituteBindings::class,
         ]);
 
@@ -49,6 +56,8 @@ return Application::configure(basePath: dirname(__DIR__))
             'role' => RoleMiddleware::class,
             'permission' => PermissionMiddleware::class,
             'role_or_permission' => RoleOrPermissionMiddleware::class,
+            'single.session' => EnsureSingleActiveSession::class,
+            'pos.device.registered' => EnsureRegisteredPosDevice::class,
             'pos.pin.unlocked' => EnsurePosPinUnlocked::class,
         ]);
     })

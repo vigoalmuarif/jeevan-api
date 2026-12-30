@@ -49,6 +49,12 @@ class SalesTransactionResource extends JsonResource
                 'id' => (int) $this->cashierShift->id,
                 'shift_number' => (string) $this->cashierShift->shift_number,
             ] : null),
+            'pos_device_id' => $this->pos_device_id ? (int) $this->pos_device_id : null,
+            'pos_device' => $this->whenLoaded('posDevice', fn () => $this->posDevice ? [
+                'id' => (int) $this->posDevice->id,
+                'code' => (string) $this->posDevice->code,
+                'name' => (string) $this->posDevice->name,
+            ] : null),
             'customer_id' => $this->customer_id ? (int) $this->customer_id : null,
             'customer' => $this->whenLoaded('customer', fn () => $this->customer ? [
                 'id' => (int) $this->customer->id,

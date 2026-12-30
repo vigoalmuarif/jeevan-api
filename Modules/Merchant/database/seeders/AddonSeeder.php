@@ -1,4 +1,5 @@
 <?php
+
 // database/seeders/AddonSeeder.php
 
 namespace Modules\Merchant\Database\Seeders;
@@ -28,11 +29,22 @@ class AddonSeeder extends Seeder
             [
                 'code' => 'extra_branch',
                 'name' => 'Tambahan Cabang',
+                'description' => null,
                 'type' => 'per_unit',
                 'target_limit_key' => 'max_branches',
                 'bundle_quantity' => null,
                 'module_id' => null,
                 'prices' => ['monthly' => 25000, 'yearly' => 250000],
+            ],
+            [
+                'code' => 'extra_pos_device',
+                'name' => 'Tambahan Perangkat Kasir (POS)',
+                'description' => 'Menambah kuota 1 perangkat kasir POS aktif per unit add-on.',
+                'type' => 'per_unit',
+                'target_limit_key' => 'max_pos_devices',
+                'bundle_quantity' => null,
+                'module_id' => null,
+                'prices' => ['monthly' => 35000, 'yearly' => 350000],
             ],
 
             // bundle
@@ -88,26 +100,47 @@ class AddonSeeder extends Seeder
         foreach ($addons as $addon) {
             $prices = $addon['prices'];
             unset($addon['prices']);
+            $description = $addon['description'] ?? null;
+            unset($addon['description']);
 
-            $addonId = DB::table('addons')->insertGetId([
-                ...$addon,
-                'description' => null,
-                'is_active' => true,
-                'created_at' => now(),
-                'updated_at' => now(),
-            ]);
-
-            foreach ($prices as $cycle => $price) {
-                DB::table('addon_prices')->insert([
-                    'addon_id' => $addonId,
-                    'billing_cycle' => $cycle,
-                    'price' => $price,
-                    'currency' => 'IDR',
-                    'valid_from' => now(),
-                    'valid_to' => null,
+            $existingId = DB::table('addons')->where('code', $addon['code'])->value('id');
+            if ($existingId) {
+                $addonId = $existingId;
+                DB::table('addons')->where('id', $addonId)->update([
+                    ...$addon,
+                    'description' => $description,
+                    'is_active' => true,
+                    'updated_at' => now(),
+                ]);
+            } else {
+                $addonId = DB::table('addons')->insertGetId([
+                    ...$addon,
+                    'description' => $description,
+                    'is_active' => true,
                     'created_at' => now(),
                     'updated_at' => now(),
                 ]);
+            }
+
+            foreach ($prices as $cycle => $price) {
+                $priceExists = DB::table('addon_prices')
+                    ->where('addon_id', $addonId)
+                    ->where('billing_cycle', $cycle)
+                    ->whereNull('valid_to')
+                    ->exists();
+
+                if (! $priceExists) {
+                    DB::table('addon_prices')->insert([
+                        'addon_id' => $addonId,
+                        'billing_cycle' => $cycle,
+                        'price' => $price,
+                        'currency' => 'IDR',
+                        'valid_from' => now(),
+                        'valid_to' => null,
+                        'created_at' => now(),
+                        'updated_at' => now(),
+                    ]);
+                }
             }
         }
     }

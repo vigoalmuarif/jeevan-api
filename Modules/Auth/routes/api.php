@@ -14,16 +14,17 @@ use Modules\Auth\Http\Controllers\SetupWizardController;
 foreach (['v1/auth', 'auth'] as $prefix) {
     Route::prefix($prefix)->group(function () {
         // Public
-        Route::post('register',              [RegisterController::class, 'register']);
-        Route::get('register/check-slug',    [RegisterController::class, 'checkSlug']);
-        Route::post('login',                 [AuthController::class, 'login'])->middleware('web');
-        Route::post('select-branch',         [AuthController::class, 'selectBranch']);
+        Route::post('register', [RegisterController::class, 'register']);
+        Route::get('register/check-slug', [RegisterController::class, 'checkSlug']);
+        Route::post('login', [AuthController::class, 'login'])->middleware('web');
+        Route::post('select-branch', [AuthController::class, 'selectBranch']);
 
         // Authenticated
         Route::middleware(['auth:merchant'])->group(function () {
             Route::post('setup-wizard', [SetupWizardController::class, 'setup']);
             Route::post('logout', [AuthController::class, 'logout']);
             Route::get('me', [AuthController::class, 'me']);
+            Route::get('session-check', [AuthController::class, 'sessionCheck']);
         });
     });
 }

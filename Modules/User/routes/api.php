@@ -37,6 +37,10 @@ Route::middleware([
         ->whereNumber('user')
         ->middleware('role_or_permission:owner|core.user.update');
 
+    Route::post('/{user}/force-logout', [UserController::class, 'forceLogout'])
+        ->whereNumber('user')
+        ->middleware('role_or_permission:owner|core.user.update');
+
     Route::patch('/{user}/pos-pin', [UserController::class, 'updatePosPin'])
         ->whereNumber('user')
         ->middleware('role_or_permission:owner|core.user.update');

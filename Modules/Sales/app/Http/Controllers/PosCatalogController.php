@@ -7,6 +7,7 @@ namespace Modules\Sales\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
+use Modules\Core\Helpers\MerchantContext;
 use Modules\Sales\Http\Requests\PosCatalogRequest;
 use Modules\Sales\Http\Requests\PosCustomerSearchRequest;
 use Modules\Sales\Http\Requests\PosStocksRequest;
@@ -14,19 +15,31 @@ use Modules\Sales\Http\Requests\ResolvePosPriceRequest;
 use Modules\Sales\Http\Requests\ResolvePosPricesBatchRequest;
 use Modules\Sales\Http\Requests\ToggleSoldOutRequest;
 use Modules\Sales\Services\PosCatalogService;
+use Modules\Sales\Services\PosDeviceResolver;
 
 class PosCatalogController extends Controller
 {
     public function __construct(
         private readonly PosCatalogService $catalogService,
+        private readonly ?PosDeviceResolver $deviceResolver = null,
     ) {}
 
     public function options(Request $request): JsonResponse
     {
         $branchId = $request->filled('branch_id') ? (int) $request->query('branch_id') : null;
+        $data = $this->catalogService->options($branchId);
+
+        $resolver = $this->deviceResolver ?? app(PosDeviceResolver::class);
+        $resolution = $resolver->resolveForRequest(
+            request: $request,
+            merchant: MerchantContext::get(),
+            user: $request->user('merchant'),
+            strictSecurityChecks: true,
+        );
+        $data['current_device'] = $resolver->serializeResolution($resolution);
 
         return response()->json([
-            'data' => $this->catalogService->options($branchId),
+            'data' => $data,
         ]);
     }
 

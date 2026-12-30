@@ -203,9 +203,13 @@ class ProductVariantUnitService
                 $variantIds = $product->variants()->pluck('id')->all();
                 $isConversionChanged = abs((float) $data['conversion_value'] - (float) $conversion->conversion_value) > 0.000001;
 
-                if ($isConversionChanged && $this->hasStockMutations($merchantId, $variantIds)) {
+                $conversionLockReason = $isConversionChanged
+                    ? $this->resolveConversionLockReason($merchantId, $variantIds)
+                    : null;
+
+                if ($conversionLockReason !== null) {
                     throw ValidationException::withMessages([
-                        'conversion_value' => 'Rasio konversi satuan tidak dapat diubah karena produk sudah memiliki riwayat mutasi stok. Tambahkan satuan baru jika diperlukan.',
+                        'conversion_value' => $conversionLockReason,
                     ]);
                 }
 
@@ -279,16 +283,51 @@ class ProductVariantUnitService
         });
     }
 
-    private function hasStockMutations(int $merchantId, array $variantIds): bool
+    /**
+     * Cek apakah rasio konversi satuan produk masih boleh diubah.
+     * Terkunci otomatis bila produk/varian sudah memiliki riwayat mutasi stok atau transaksi.
+     *
+     * @param  array<int, int>  $variantIds
+     */
+    public function resolveConversionLockReason(int $merchantId, array $variantIds): ?string
     {
-        if ($variantIds === [] || ! $this->hasTable('stock_mutations')) {
-            return false;
+        if ($variantIds === []) {
+            return null;
         }
 
-        return DB::table('stock_mutations')
+        if ($this->hasTable('stock_mutations') && DB::table('stock_mutations')
             ->where('merchant_id', $merchantId)
             ->whereIn('product_variant_id', $variantIds)
-            ->exists();
+            ->exists()) {
+            return 'Rasio konversi satuan tidak dapat diubah karena produk sudah memiliki riwayat mutasi stok. Tambahkan satuan baru jika diperlukan.';
+        }
+
+        if ($this->hasTable('sales_transaction_items') && DB::table('sales_transaction_items')
+            ->where('merchant_id', $merchantId)
+            ->whereIn('product_variant_id', $variantIds)
+            ->exists()) {
+            return 'Rasio konversi satuan tidak dapat diubah karena produk sudah tercatat pada transaksi penjualan. Tambahkan satuan baru jika diperlukan.';
+        }
+
+        foreach (['purchase_order_items', 'goods_receipt_items', 'purchase_request_items'] as $purchaseTable) {
+            if ($this->hasTable($purchaseTable) && DB::table($purchaseTable)
+                ->where('merchant_id', $merchantId)
+                ->whereIn('product_variant_id', $variantIds)
+                ->exists()) {
+                return 'Rasio konversi satuan tidak dapat diubah karena produk sudah tercatat pada dokumen pembelian. Tambahkan satuan baru jika diperlukan.';
+            }
+        }
+
+        foreach (['stock_adjustment_items', 'stock_transfer_items', 'stock_opname_items', 'stock_request_items'] as $invTable) {
+            if ($this->hasTable($invTable) && DB::table($invTable)
+                ->where('merchant_id', $merchantId)
+                ->whereIn('product_variant_id', $variantIds)
+                ->exists()) {
+                return 'Rasio konversi satuan tidak dapat diubah karena produk sudah tercatat pada dokumen inventori. Tambahkan satuan baru jika diperlukan.';
+            }
+        }
+
+        return null;
     }
 
     private function hasTable(string $table): bool

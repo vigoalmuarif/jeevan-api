@@ -24,6 +24,7 @@ class CashBankAccount extends BaseModel
     {
         return [
             'opening_balance' => 'decimal:2',
+            'current_balance' => 'decimal:2',
             'is_default' => 'boolean',
             'is_active' => 'boolean',
             'sort_order' => 'integer',

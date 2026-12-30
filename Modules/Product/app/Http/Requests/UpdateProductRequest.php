@@ -10,6 +10,7 @@ use Illuminate\Validation\Rule;
 use Illuminate\Validation\Validator;
 use Modules\Core\Abstracts\BaseFormRequest;
 use Modules\Product\Http\Requests\Concerns\HasProductValidationMessages;
+use Modules\Product\Services\ProductService;
 
 class UpdateProductRequest extends BaseFormRequest
 {
@@ -101,7 +102,13 @@ class UpdateProductRequest extends BaseFormRequest
                 ->first(['type', 'track_stock', 'is_taxable', 'tax_rate']);
 
             if ($current !== null && $this->has('type') && $this->input('type') !== $current->type) {
-                $validator->errors()->add('type', 'Jenis produk tidak dapat diubah setelah produk dibuat.');
+                $lockReason = app(ProductService::class)->resolveTypeChangeLockReason(
+                    (int) $this->route('product'),
+                    (int) $this->merchantId(),
+                );
+                if ($lockReason !== null) {
+                    $validator->errors()->add('type', $lockReason);
+                }
             }
 
             $isTaxable = $this->has('is_taxable') ? $this->boolean('is_taxable') : (bool) $current?->is_taxable;
@@ -111,12 +118,12 @@ class UpdateProductRequest extends BaseFormRequest
                 $validator->errors()->add('tax_rate', 'Tarif pajak wajib diisi ketika status kena pajak aktif.');
             }
 
-            $type = $current?->type ?? $this->input('type');
-            $trackStock = $this->has('track_stock') ? $this->boolean('track_stock') : (bool) $current?->track_stock;
-            if ($type === 'service' && $trackStock) {
+            $effectiveType = $this->has('type') ? $this->input('type') : $current?->type;
+            $trackStock = $this->has('track_stock') ? $this->boolean('track_stock') : ($effectiveType === 'service' ? false : (bool) $current?->track_stock);
+            if ($effectiveType === 'service' && $trackStock) {
                 $validator->errors()->add('track_stock', 'Produk jasa tidak dapat mengelola stok.');
             }
-            if ($type === 'service' && ! empty($this->input('supplier_ids'))) {
+            if ($effectiveType === 'service' && ! empty($this->input('supplier_ids'))) {
                 $validator->errors()->add('supplier_ids', 'Supplier hanya dapat dihubungkan dengan produk fisik.');
             }
         });

@@ -60,6 +60,11 @@ class SalesTransaction extends BaseModel
         return $this->belongsTo(CashierShift::class);
     }
 
+    public function posDevice(): BelongsTo
+    {
+        return $this->belongsTo(PosDevice::class, 'pos_device_id');
+    }
+
     public function diningTable(): BelongsTo
     {
         return $this->belongsTo(DiningTable::class, 'dining_table_id');

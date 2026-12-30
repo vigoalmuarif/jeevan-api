@@ -37,6 +37,7 @@ use Modules\Sales\Models\Voucher;
 use Modules\Sales\Models\VoucherCode;
 use Modules\Sales\Models\VoucherRedemption;
 use Modules\Sales\Services\Pricing\PricingPipelineService;
+use Modules\Sales\Support\PosDeviceContext;
 use Modules\User\Models\User;
 
 class SalesTransactionService
@@ -55,16 +56,21 @@ class SalesTransactionService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
+        $relations = [
+            'branch:id,name',
+            'warehouse:id,name',
+            'customer:id,code,name,phone',
+            'creator:id,name',
+            'cashierShift:id,shift_number',
+            'payments',
+        ];
+        if (Schema::hasTable('pos_devices') && Schema::hasColumn('sales_transactions', 'pos_device_id')) {
+            $relations[] = 'posDevice:id,code,name';
+        }
+
         $query = SalesTransaction::query()
             ->where('merchant_id', $merchantId)
-            ->with([
-                'branch:id,name',
-                'warehouse:id,name',
-                'customer:id,code,name,phone',
-                'creator:id,name',
-                'cashierShift:id,shift_number',
-                'payments',
-            ])
+            ->with($relations)
             ->withCount('items');
 
         if (! empty($filters['status'])) {
@@ -579,6 +585,11 @@ class SalesTransactionService
                     }
                 }
 
+                if (Schema::hasColumn('sales_transactions', 'pos_device_id')) {
+                    $txPayload['pos_device_id'] = PosDeviceContext::id()
+                        ?? ($shift && isset($shift->pos_device_id) ? (int) $shift->pos_device_id : null);
+                }
+
                 $transaction = SalesTransaction::query()->create($txPayload);
 
                 // 7. Simpan item & lakukan mutasi stok (DEC-07: urutkan deterministik per product_variant_id ASC).
@@ -966,6 +977,14 @@ class SalesTransactionService
                     'sold_at' => $now,
                     'updated_by' => $userId,
                 ];
+
+                if (Schema::hasColumn('sales_transactions', 'pos_device_id')) {
+                    $resolvedDeviceId = PosDeviceContext::id()
+                        ?? ($shift->pos_device_id ?? $transaction->pos_device_id);
+                    if ($resolvedDeviceId !== null) {
+                        $updatePayload['pos_device_id'] = (int) $resolvedDeviceId;
+                    }
+                }
 
                 if (Schema::hasColumn('sales_transactions', 'order_type')) {
                     $updatePayload['order_type'] = $orderType->value;

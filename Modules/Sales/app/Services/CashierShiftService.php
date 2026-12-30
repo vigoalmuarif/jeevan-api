@@ -19,6 +19,7 @@ use Modules\Sales\Enums\SalesReturnStatus;
 use Modules\Sales\Enums\SalesTransactionStatus;
 use Modules\Sales\Models\CashierShift;
 use Modules\Sales\Models\CashierShiftMovement;
+use Modules\Sales\Support\PosDeviceContext;
 
 class CashierShiftService
 {
@@ -31,9 +32,14 @@ class CashierShiftService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
+        $relations = ['branch:id,name', 'user:id,name', 'closedByUser:id,name'];
+        if ($this->hasPosDeviceSchema()) {
+            $relations[] = 'posDevice:id,code,name';
+        }
+
         $query = CashierShift::query()
             ->where('merchant_id', $merchantId)
-            ->with(['branch:id,name', 'user:id,name', 'closedByUser:id,name']);
+            ->with($relations);
 
         if (! empty($filters['branch_id'])) {
             $query->where('branch_id', (int) $filters['branch_id']);
@@ -86,11 +92,16 @@ class CashierShiftService
             return null;
         }
 
+        $relations = ['branch:id,name', 'user:id,name', 'movements.creator:id,name'];
+        if ($this->hasPosDeviceSchema()) {
+            $relations[] = 'posDevice:id,code,name';
+        }
+
         $query = CashierShift::query()
             ->where('merchant_id', $merchantId)
             ->where('user_id', $resolvedUserId)
             ->where('status', CashierShiftStatus::Open->value)
-            ->with(['branch:id,name', 'user:id,name', 'movements.creator:id,name']);
+            ->with($relations);
 
         if ($branchId !== null) {
             $query->where('branch_id', $branchId);
@@ -138,7 +149,28 @@ class CashierShiftService
                 ]);
             }
 
-            $shift = CashierShift::query()->create([
+            $posDeviceId = $this->hasPosDeviceSchema()
+                ? (isset($data['pos_device_id']) ? (int) $data['pos_device_id'] : PosDeviceContext::id())
+                : null;
+
+            if ($posDeviceId !== null) {
+                $deviceOpenShift = CashierShift::query()
+                    ->where('merchant_id', $merchantId)
+                    ->where('pos_device_id', $posDeviceId)
+                    ->where('status', CashierShiftStatus::Open->value)
+                    ->with('user:id,name')
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($deviceOpenShift && (int) $deviceOpenShift->user_id !== $userId) {
+                    $ownerName = $deviceOpenShift->user?->name ?? 'kasir lain';
+                    throw ValidationException::withMessages([
+                        'pos_device_id' => "Perangkat ini masih memiliki shift aktif ({$deviceOpenShift->shift_number}) milik {$ownerName}. Tutup shift tersebut terlebih dahulu.",
+                    ]);
+                }
+            }
+
+            $payload = [
                 'merchant_id' => $merchantId,
                 'branch_id' => $branchId,
                 'user_id' => $userId,
@@ -147,9 +179,20 @@ class CashierShiftService
                 'opening_cash' => round((float) ($data['opening_cash'] ?? 0), 2),
                 'opened_at' => now(),
                 'notes' => $data['notes'] ?? null,
-            ]);
+            ];
 
-            return $shift->load(['branch:id,name', 'user:id,name', 'movements.creator:id,name']);
+            if ($this->hasPosDeviceSchema()) {
+                $payload['pos_device_id'] = $posDeviceId;
+            }
+
+            $shift = CashierShift::query()->create($payload);
+
+            $loadRelations = ['branch:id,name', 'user:id,name', 'movements.creator:id,name'];
+            if ($this->hasPosDeviceSchema()) {
+                $loadRelations[] = 'posDevice:id,code,name';
+            }
+
+            return $shift->load($loadRelations);
         });
     }
 
@@ -158,9 +201,14 @@ class CashierShiftService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
+        $relations = ['branch:id,name', 'user:id,name', 'closedByUser:id,name', 'movements.creator:id,name'];
+        if ($this->hasPosDeviceSchema()) {
+            $relations[] = 'posDevice:id,code,name';
+        }
+
         $shift = CashierShift::query()
             ->where('merchant_id', $merchantId)
-            ->with(['branch:id,name', 'user:id,name', 'closedByUser:id,name', 'movements.creator:id,name'])
+            ->with($relations)
             ->findOrFail($shiftId);
 
         return [
@@ -418,6 +466,12 @@ class CashierShiftService
             'payment_breakdown' => $paymentBreakdown,
             'channel_breakdown' => $channelBreakdown,
         ];
+    }
+
+    private function hasPosDeviceSchema(): bool
+    {
+        return Schema::hasTable('pos_devices')
+            && Schema::hasColumn('cashier_shifts', 'pos_device_id');
     }
 
     /**

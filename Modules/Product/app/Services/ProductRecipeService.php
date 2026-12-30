@@ -103,12 +103,13 @@ class ProductRecipeService
             ->all();
 
         $avgCostByVariant = $this->batchResolveIngredientAvgCosts($merchantId, $ingredientVariantIds);
+        $totalStockByVariant = $this->batchResolveIngredientTotalStocks($merchantId, $ingredientVariantIds);
 
-        $rows = $variants->map(function (ProductVariant $variant) use ($recipesByVariant, $avgCostByVariant) {
+        $rows = $variants->map(function (ProductVariant $variant) use ($recipesByVariant, $avgCostByVariant, $totalStockByVariant) {
             /** @var ProductRecipe|null $recipe */
             $recipe = $recipesByVariant->get($variant->id);
 
-            return $this->formatVariantRecipeSummary($variant, $recipe, $avgCostByVariant);
+            return $this->formatVariantRecipeSummary($variant, $recipe, $avgCostByVariant, $totalStockByVariant);
         })->values()->all();
 
         return [
@@ -239,8 +240,9 @@ class ProductRecipeService
             : [];
 
         $avgCostByVariant = $this->batchResolveIngredientAvgCosts($merchantId, $ingredientVariantIds);
+        $totalStockByVariant = $this->batchResolveIngredientTotalStocks($merchantId, $ingredientVariantIds);
 
-        return $this->formatVariantRecipeSummary($variant, $recipe, $avgCostByVariant);
+        return $this->formatVariantRecipeSummary($variant, $recipe, $avgCostByVariant, $totalStockByVariant);
     }
 
     /**
@@ -429,13 +431,41 @@ class ProductRecipeService
     }
 
     /**
+     * Total stok fisik bahan baku pada seluruh gudang aktif merchant (1 query, ZERO N+1).
+     *
+     * @param  array<int, int>  $variantIds
+     * @return array<int, float>
+     */
+    private function batchResolveIngredientTotalStocks(int $merchantId, array $variantIds): array
+    {
+        if (empty($variantIds) || ! Schema::hasTable('warehouse_stocks')) {
+            return [];
+        }
+
+        return DB::table('warehouse_stocks as ws')
+            ->join('warehouses as w', 'w.id', '=', 'ws.warehouse_id')
+            ->where('ws.merchant_id', $merchantId)
+            ->where('w.merchant_id', $merchantId)
+            ->where('w.is_active', true)
+            ->whereNull('w.deleted_at')
+            ->whereIn('ws.product_variant_id', $variantIds)
+            ->groupBy('ws.product_variant_id')
+            ->selectRaw('ws.product_variant_id, COALESCE(SUM(ws.quantity), 0) as total_qty')
+            ->pluck('total_qty', 'product_variant_id')
+            ->map(fn ($v) => round((float) $v, 4))
+            ->all();
+    }
+
+    /**
      * @param  array<int, float>  $avgCostByVariant
+     * @param  array<int, float>  $totalStockByVariant
      * @return array<string, mixed>
      */
     private function formatVariantRecipeSummary(
         ProductVariant $variant,
         ?ProductRecipe $recipe,
         array $avgCostByVariant,
+        array $totalStockByVariant = [],
     ): array {
         /** @var ProductVariantUnit|null $baseUnit */
         $baseUnit = $variant->units->first();
@@ -493,6 +523,28 @@ class ProductRecipeService
             ? round(($estimatedMargin / $sellingPrice) * 100, 1)
             : 0.0;
 
+        $estimatedAvailablePortions = null;
+        if ($recipe && $recipe->is_active && ! empty($formattedItems)) {
+            $neededByIngredient = [];
+            foreach ($formattedItems as $fi) {
+                $reqPerPortion = round(((float) $fi['effective_base_qty']) / $yieldQty, 4);
+                if ($reqPerPortion <= 0) {
+                    continue;
+                }
+                $ingVarId = (int) $fi['ingredient_variant_id'];
+                $neededByIngredient[$ingVarId] = round(($neededByIngredient[$ingVarId] ?? 0.0) + $reqPerPortion, 4);
+            }
+            if (! empty($neededByIngredient)) {
+                $minPortions = null;
+                foreach ($neededByIngredient as $ingVarId => $reqPerPortion) {
+                    $stockQty = max(0.0, (float) ($totalStockByVariant[$ingVarId] ?? 0));
+                    $possible = floor(($stockQty + 0.0000001) / $reqPerPortion);
+                    $minPortions = $minPortions === null ? $possible : min($minPortions, $possible);
+                }
+                $estimatedAvailablePortions = max(0, (int) ($minPortions ?? 0));
+            }
+        }
+
         return [
             'product_variant_id' => (int) $variant->id,
             'product_id' => (int) $variant->product_id,
@@ -507,6 +559,7 @@ class ProductRecipeService
             'yield_qty' => $yieldQty,
             'notes' => $recipe?->notes,
             'ingredient_count' => count($formattedItems),
+            'estimated_available_portions' => $estimatedAvailablePortions,
             'estimated_food_cost' => $estimatedFoodCost,
             'food_cost_percent' => $foodCostPercent,
             'estimated_margin' => $estimatedMargin,

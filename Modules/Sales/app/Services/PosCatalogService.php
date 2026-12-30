@@ -210,6 +210,9 @@ class PosCatalogService
             priceListId: $priceListId,
         );
 
+        // Batch-load estimasi porsi tersedia dari resep aktif berdasarkan stok bahan baku gudang utama (ZERO N+1).
+        $recipeAvailableByVariant = $this->batchResolveRecipeAvailableStocks($merchantId, $warehouseId, $variantIds);
+
         // Batch-load Quick 86 (Sold Out today) status for all variants on this page (1 query, ZERO N+1).
         $soldOutVariantMap = [];
         if (! empty($variantIds) && Schema::hasTable('branch_sold_out_items')) {
@@ -229,12 +232,13 @@ class PosCatalogService
             }
         }
 
-        $items = $paginator->getCollection()->map(function (ProductVariant $variant) use ($stocksByVariant, $resolvedPrices, $modifiersByProduct, $bundlesByProduct, $soldOutVariantMap, $hasTaxSchema) {
+        $items = $paginator->getCollection()->map(function (ProductVariant $variant) use ($stocksByVariant, $resolvedPrices, $modifiersByProduct, $bundlesByProduct, $recipeAvailableByVariant, $soldOutVariantMap, $hasTaxSchema) {
             $onHand = round((float) ($stocksByVariant[$variant->id] ?? 0), 4);
             $product = $variant->product;
             $imagePath = $variant->images->first()?->path ?? $product?->images?->first()?->path;
             $productTax = $hasTaxSchema && $product?->relationLoaded('tax') ? $product->tax : null;
             $bundleMeta = $bundlesByProduct[(int) $variant->product_id] ?? null;
+            $hasRecipe = array_key_exists((int) $variant->id, $recipeAvailableByVariant);
 
             $units = $variant->units->map(function ($vu) use ($resolvedPrices, $bundleMeta) {
                 $resolved = $resolvedPrices[(int) $vu->id] ?? [
@@ -266,7 +270,9 @@ class PosCatalogService
                 $isSoldOut = true;
             }
 
-            $availableStock = $bundleMeta !== null ? $bundleMeta['available_stock'] : null;
+            $availableStock = $bundleMeta !== null
+                ? $bundleMeta['available_stock']
+                : ($hasRecipe ? $recipeAvailableByVariant[(int) $variant->id] : null);
 
             return [
                 'product_id' => (int) $variant->product_id,
@@ -275,6 +281,7 @@ class PosCatalogService
                 'variant_name' => $variant->name,
                 'sku' => $variant->sku,
                 'track_stock' => (bool) ($product?->track_stock ?? true),
+                'has_recipe' => $hasRecipe,
                 'is_sold_out' => $isSoldOut,
                 'is_taxable' => (bool) ($product?->is_taxable ?? false),
                 'tax_id' => $hasTaxSchema && $product?->tax_id !== null ? (int) $product->tax_id : null,
@@ -338,9 +345,13 @@ class PosCatalogService
             ->whereIn('product_variant_id', $ids)
             ->pluck('quantity', 'product_variant_id');
 
+        $recipeAvailableByVariant = $this->batchResolveRecipeAvailableStocks($merchantId, $warehouseId, $ids);
+
         $result = [];
         foreach ($ids as $id) {
-            $result[$id] = round((float) ($stocksByVariant[$id] ?? 0), 4);
+            $result[$id] = array_key_exists($id, $recipeAvailableByVariant)
+                ? $recipeAvailableByVariant[$id]
+                : round((float) ($stocksByVariant[$id] ?? 0), 4);
         }
 
         return $result;
@@ -1072,6 +1083,102 @@ class PosCatalogService
                 'fixed_items' => $fixedFormatted,
                 'groups' => $groupsFormatted,
             ];
+        }
+
+        return $result;
+    }
+
+    /**
+     * Hitung estimasi porsi tersedia secara batch untuk varian yang memiliki resep aktif
+     * berdasarkan stok bahan baku aktual di gudang utama cabang (ZERO N+1).
+     *
+     * @param  array<int, int>  $variantIds
+     * @return array<int, float>
+     */
+    private function batchResolveRecipeAvailableStocks(int $merchantId, int $warehouseId, array $variantIds): array
+    {
+        if (empty($variantIds) || ! Schema::hasTable('product_recipes') || ! Schema::hasTable('product_recipe_items')) {
+            return [];
+        }
+
+        $recipes = DB::table('product_recipes')
+            ->where('merchant_id', $merchantId)
+            ->whereIn('product_variant_id', $variantIds)
+            ->where('is_active', true)
+            ->whereNull('deleted_at')
+            ->get(['id', 'product_variant_id', 'yield_qty']);
+
+        if ($recipes->isEmpty()) {
+            return [];
+        }
+
+        $recipeIds = $recipes->pluck('id')->map(fn ($id) => (int) $id)->all();
+
+        $recipeItems = DB::table('product_recipe_items as pri')
+            ->join('product_variant_units as pvu', 'pvu.id', '=', 'pri.ingredient_variant_unit_id')
+            ->where('pri.merchant_id', $merchantId)
+            ->whereIn('pri.product_recipe_id', $recipeIds)
+            ->whereNull('pvu.deleted_at')
+            ->get([
+                'pri.product_recipe_id',
+                'pri.quantity',
+                'pri.waste_percent',
+                'pvu.product_variant_id as ingredient_variant_id',
+                'pvu.conversion_value',
+            ]);
+
+        if ($recipeItems->isEmpty()) {
+            return [];
+        }
+
+        $ingredientVariantIds = $recipeItems
+            ->pluck('ingredient_variant_id')
+            ->map(fn ($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+
+        $ingredientStocks = DB::table('warehouse_stocks')
+            ->where('merchant_id', $merchantId)
+            ->where('warehouse_id', $warehouseId)
+            ->whereIn('product_variant_id', $ingredientVariantIds)
+            ->pluck('quantity', 'product_variant_id');
+
+        $itemsByRecipe = $recipeItems->groupBy('product_recipe_id');
+        $result = [];
+
+        foreach ($recipes as $rec) {
+            $items = $itemsByRecipe->get($rec->id, collect());
+            if ($items->isEmpty()) {
+                continue;
+            }
+
+            $yieldQty = max(0.0001, (float) $rec->yield_qty);
+            $neededByIngredient = [];
+
+            foreach ($items as $ri) {
+                $effectiveQty = ((float) $ri->quantity * (1 + ((float) $ri->waste_percent / 100))) / $yieldQty;
+                $conv = max(0.0001, (float) $ri->conversion_value);
+                $reqBase = round($effectiveQty * $conv, 4);
+                if ($reqBase <= 0) {
+                    continue;
+                }
+                $ingVarId = (int) $ri->ingredient_variant_id;
+                $neededByIngredient[$ingVarId] = round(($neededByIngredient[$ingVarId] ?? 0.0) + $reqBase, 4);
+            }
+
+            if (empty($neededByIngredient)) {
+                continue;
+            }
+
+            $minPortions = null;
+            foreach ($neededByIngredient as $ingVarId => $reqBase) {
+                $stockQty = max(0.0, (float) ($ingredientStocks[$ingVarId] ?? 0));
+                $possible = floor(($stockQty + 0.0000001) / $reqBase);
+                $minPortions = $minPortions === null ? $possible : min($minPortions, $possible);
+            }
+
+            $result[(int) $rec->product_variant_id] = (float) max(0, (int) ($minPortions ?? 0));
         }
 
         return $result;

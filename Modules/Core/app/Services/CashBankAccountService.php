@@ -151,7 +151,11 @@ class CashBankAccountService extends BaseService
             $account->account_number = $this->nullableTrimmed($data['account_number'] ?? null);
             $account->account_holder = $this->nullableTrimmed($data['account_holder'] ?? null);
             $account->currency = strtoupper(trim((string) ($data['currency'] ?? 'IDR'))) ?: 'IDR';
-            $account->opening_balance = round((float) ($data['opening_balance'] ?? 0), 2);
+            $openingBalance = round((float) ($data['opening_balance'] ?? 0), 2);
+            $account->opening_balance = $openingBalance;
+            if (Schema::hasColumn('cash_bank_accounts', 'current_balance')) {
+                $account->current_balance = $openingBalance;
+            }
             $account->is_default = $isDefault;
             $account->is_active = $isActive;
             $account->description = $this->nullableTrimmed($data['description'] ?? null);

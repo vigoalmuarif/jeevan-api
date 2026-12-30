@@ -739,10 +739,77 @@ class WarehouseStockAuditTest extends TestCase
         ]);
     }
 
+    public function test_active_recipe_variant_without_physical_stock_is_excluded_from_warehouse_stocks(): void
+    {
+        // Buat produk menu ber-resep (track_stock = true, belum punya stok fisik di warehouse_stocks)
+        DB::table('products')->insert([
+            'id' => 90,
+            'merchant_id' => 1,
+            'name' => 'Minuman Teh',
+            'type' => 'product',
+            'track_stock' => true,
+            'min_stock' => 0,
+            'is_active' => true,
+        ]);
+        DB::table('product_variants')->insert([
+            'id' => 900,
+            'merchant_id' => 1,
+            'product_id' => 90,
+            'name' => 'Regular',
+            'sku' => 'TEH-REG',
+            'is_active' => true,
+        ]);
+        DB::table('product_variant_units')->insert([
+            'id' => 9000,
+            'merchant_id' => 1,
+            'product_variant_id' => 900,
+            'unit_id' => 1,
+            'is_base' => true,
+        ]);
+        DB::table('branch_active_products')->insert([
+            'id' => 90,
+            'merchant_id' => 1,
+            'branch_id' => 1,
+            'product_variant_id' => 900,
+        ]);
+        DB::table('product_recipes')->insert([
+            'id' => 1,
+            'merchant_id' => 1,
+            'product_variant_id' => 900,
+            'yield_qty' => 1,
+            'is_active' => true,
+        ]);
+
+        // Saat include_unstocked = 1, Minuman Teh yang punya resep aktif & stok fisik 0 TIDAK tampil di Stok Gudang
+        $req = Request::create('/api/inventory/warehouse-stocks', 'GET', [
+            'include_unstocked' => 1,
+            'filter' => ['warehouse_id' => 1],
+        ]);
+        $unstockedResult = $this->service->getPaginated($req);
+        $variantIds = collect($unstockedResult->items())->pluck('product_variant_id')->map(fn ($id) => (int) $id)->all();
+        $this->assertNotContains(900, $variantIds);
+
+        // Jika suatu saat memang ada saldo fisik aktual (!= 0), tetap tampil agar valuasi/rekonsiliasi tidak hilang
+        DB::table('warehouse_stocks')->insert([
+            'merchant_id' => 1,
+            'warehouse_id' => 1,
+            'product_variant_id' => 900,
+            'quantity' => 5,
+            'avg_cost' => 2000,
+        ]);
+
+        $stockedReq = Request::create('/api/inventory/warehouse-stocks', 'GET', [
+            'filter' => ['warehouse_id' => 1],
+        ]);
+        $stockedResult = $this->service->getPaginated($stockedReq);
+        $stockedVariantIds = collect($stockedResult->items())->pluck('product_variant_id')->map(fn ($id) => (int) $id)->all();
+        $this->assertContains(900, $stockedVariantIds);
+    }
+
     private function createSchema(): void
     {
         $tables = [
-            'stock_mutations', 'stock_batches', 'purchase_order_items', 'purchase_orders', 'suppliers',
+            'product_recipes', 'stock_mutations', 'stock_batches', 'purchase_order_items', 'purchase_orders', 'suppliers',
             'stock_transfer_items', 'stock_transfers', 'warehouse_stock_thresholds', 'warehouse_stocks',
             'branch_active_products', 'product_variant_units', 'product_variants', 'product_categories', 'products', 'categories',
             'units', 'user_branches', 'branch_warehouses', 'warehouses', 'branches', 'merchants',
@@ -959,6 +1026,14 @@ class WarehouseStockAuditTest extends TestCase
             $table->timestamp('mutated_at')->nullable();
             $table->unsignedBigInteger('created_by')->nullable();
             $table->timestamp('created_at')->nullable();
+        });
+        Schema::create('product_recipes', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->unsignedBigInteger('product_variant_id');
+            $table->decimal('yield_qty', 15, 4)->default(1);
+            $table->boolean('is_active')->default(true);
+            $table->softDeletes();
         });
     }
 }

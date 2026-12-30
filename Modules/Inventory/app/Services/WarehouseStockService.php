@@ -217,6 +217,21 @@ class WarehouseStockService
                 })->orWhereRaw('COALESCE(warehouse_stocks.quantity, 0) <> 0');
             });
 
+        // Produk menu ber-resep aktif (make-to-order) melacak stok lewat bahan bakunya, bukan stok fisik barang jadi,
+        // kecuali apabila masih memiliki saldo fisik aktual (!= 0) di gudang.
+        if ($this->tableExists('product_recipes')) {
+            $query->where(function ($q) use ($merchantId) {
+                $q->whereNotExists(function ($sub) use ($merchantId) {
+                    $sub->selectRaw('1')
+                        ->from('product_recipes as pr')
+                        ->whereColumn('pr.product_variant_id', 'product_variants.id')
+                        ->where('pr.merchant_id', $merchantId)
+                        ->where('pr.is_active', true)
+                        ->whereNull('pr.deleted_at');
+                })->orWhereRaw('COALESCE(warehouse_stocks.quantity, 0) <> 0');
+            });
+        }
+
         // Isolasi cabang user
         if ($accessibleBranchIds !== null) {
             if ($accessibleBranchIds === []) {
@@ -1244,6 +1259,21 @@ class WarehouseStockService
                         ->where('product_variants.is_active', true);
                 })->orWhere('warehouse_stocks.quantity', '<>', 0);
             });
+
+        // Produk menu ber-resep aktif (make-to-order) melacak stok lewat bahan bakunya,
+        // kecuali masih memiliki saldo fisik aktual (!= 0) di gudang.
+        if ($this->tableExists('product_recipes')) {
+            $query->where(function (Builder $q) use ($merchantId) {
+                $q->whereNotExists(function ($sub) use ($merchantId) {
+                    $sub->selectRaw('1')
+                        ->from('product_recipes as pr')
+                        ->whereColumn('pr.product_variant_id', 'product_variants.id')
+                        ->where('pr.merchant_id', $merchantId)
+                        ->where('pr.is_active', true)
+                        ->whereNull('pr.deleted_at');
+                })->orWhere('warehouse_stocks.quantity', '<>', 0);
+            });
+        }
 
         if ($accessibleBranchIds !== null) {
             if ($accessibleBranchIds === []) {

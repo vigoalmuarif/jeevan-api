@@ -5,15 +5,21 @@ declare(strict_types=1);
 use Illuminate\Support\Facades\Route;
 use Modules\Sales\Http\Controllers\CashierShiftController;
 use Modules\Sales\Http\Controllers\KitchenDisplayController;
+use Modules\Sales\Http\Controllers\KitchenVoidReportController;
 use Modules\Sales\Http\Controllers\PosCatalogController;
+use Modules\Sales\Http\Controllers\PosDeviceController;
 use Modules\Sales\Http\Controllers\PosPinController;
 use Modules\Sales\Http\Controllers\PosSettingsController;
 use Modules\Sales\Http\Controllers\PricingEvaluateController;
 use Modules\Sales\Http\Controllers\PromotionController;
+use Modules\Sales\Http\Controllers\PublicQrOrderController;
+use Modules\Sales\Http\Controllers\QrOrderController;
 use Modules\Sales\Http\Controllers\SalesDiscountController;
 use Modules\Sales\Http\Controllers\SalesReturnController;
 use Modules\Sales\Http\Controllers\SalesTransactionController;
 use Modules\Sales\Http\Controllers\TableManagementController;
+use Modules\Sales\Http\Controllers\TableReservationController;
+use Modules\Sales\Http\Controllers\TableWaitlistController;
 use Modules\Sales\Http\Controllers\VoucherController;
 
 Route::middleware([
@@ -22,19 +28,56 @@ Route::middleware([
     'auth:merchant',
     'module:sales',
 ])->prefix('sales')->name('sales.')->group(function () {
+    // POS Device Management & Activation (Kuota max_pos_devices + Add-on extra_pos_device)
+    Route::prefix('pos/devices')->group(function () {
+        Route::get('current', [PosDeviceController::class, 'current'])
+            ->middleware('role_or_permission:owner|sales.pos.access|sales.device.view|sales.device.manage');
+        Route::post('activate', [PosDeviceController::class, 'activate'])
+            ->middleware(['role_or_permission:owner|sales.pos.access|sales.device.manage', 'throttle:5,1']);
+        Route::post('quick-register', [PosDeviceController::class, 'quickRegister'])
+            ->middleware(['role_or_permission:owner|sales.device.manage', 'throttle:10,1']);
+        Route::post('deactivate-current', [PosDeviceController::class, 'deactivateCurrent'])
+            ->middleware('role_or_permission:owner|sales.pos.access|sales.device.manage');
+        Route::get('/', [PosDeviceController::class, 'index'])
+            ->middleware('role_or_permission:owner|sales.device.view|sales.device.manage');
+        Route::post('/', [PosDeviceController::class, 'store'])
+            ->middleware('role_or_permission:owner|sales.device.manage');
+        Route::get('{device}', [PosDeviceController::class, 'show'])
+            ->whereNumber('device')
+            ->middleware('role_or_permission:owner|sales.device.view|sales.device.manage');
+        Route::patch('{device}', [PosDeviceController::class, 'update'])
+            ->whereNumber('device')
+            ->middleware('role_or_permission:owner|sales.device.manage');
+        Route::post('{device}/pairing-code', [PosDeviceController::class, 'regeneratePairingCode'])
+            ->whereNumber('device')
+            ->middleware('role_or_permission:owner|sales.device.manage');
+        Route::post('{device}/unbind', [PosDeviceController::class, 'unbind'])
+            ->whereNumber('device')
+            ->middleware('role_or_permission:owner|sales.device.manage');
+        Route::post('{device}/suspend', [PosDeviceController::class, 'suspend'])
+            ->whereNumber('device')
+            ->middleware('role_or_permission:owner|sales.device.manage');
+        Route::post('{device}/resume', [PosDeviceController::class, 'resume'])
+            ->whereNumber('device')
+            ->middleware('role_or_permission:owner|sales.device.manage');
+        Route::post('{device}/revoke', [PosDeviceController::class, 'revoke'])
+            ->whereNumber('device')
+            ->middleware('role_or_permission:owner|sales.device.manage');
+    });
+
     // POS Catalog & Options
     Route::get('pos/options', [PosCatalogController::class, 'options'])
-        ->middleware('role_or_permission:owner|sales.pos.access|sales.view|sales.shift.manage');
+        ->middleware('role_or_permission:owner|sales.pos.access|sales.view|sales.shift.manage|sales.device.view|sales.device.manage');
     Route::get('pos/catalog', [PosCatalogController::class, 'catalog'])
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::get('pos/stocks', [PosCatalogController::class, 'stocks'])
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::get('pos/customers', [PosCatalogController::class, 'customers'])
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::post('pos/resolve-price', [PosCatalogController::class, 'resolvePrice'])
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::post('pos/resolve-prices', [PosCatalogController::class, 'resolvePrices'])
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::get('pos/sold-out', [PosCatalogController::class, 'soldOutMenu'])
         ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage|sales.kds.access');
     Route::post('pos/sold-out/toggle', [PosCatalogController::class, 'toggleSoldOut'])
@@ -63,7 +106,7 @@ Route::middleware([
         ->middleware('role_or_permission:owner|sales.discount.manage');
 
     Route::post('pricing/evaluate', [PricingEvaluateController::class, 'evaluate'])
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
 
     // Promo Engine Otomatis (Fase 2)
     Route::get('promotions/options', [PromotionController::class, 'options'])
@@ -127,33 +170,33 @@ Route::middleware([
     Route::get('shifts', [CashierShiftController::class, 'index'])
         ->middleware('role_or_permission:owner|sales.shift.manage|sales.view');
     Route::post('shifts/open', [CashierShiftController::class, 'open'])
-        ->middleware(['role_or_permission:owner|sales.pos.access|sales.shift.manage', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access|sales.shift.manage', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::get('shifts/{shift}', [CashierShiftController::class, 'show'])
         ->whereNumber('shift')
         ->middleware('role_or_permission:owner|sales.shift.manage|sales.view');
     Route::post('shifts/{shift}/movements', [CashierShiftController::class, 'addMovement'])
         ->whereNumber('shift')
-        ->middleware(['role_or_permission:owner|sales.pos.access|sales.shift.manage', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access|sales.shift.manage', 'pos.device.registered:allow_shift_manager', 'pos.pin.unlocked']);
     Route::post('shifts/{shift}/close', [CashierShiftController::class, 'close'])
         ->whereNumber('shift')
-        ->middleware(['role_or_permission:owner|sales.pos.access|sales.shift.manage', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access|sales.shift.manage', 'pos.device.registered:allow_shift_manager', 'pos.pin.unlocked']);
 
     // Sales Transactions (Checkout, Hold, History, Void)
     Route::get('transactions/held', [SalesTransactionController::class, 'held'])
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::get('transactions', [SalesTransactionController::class, 'index'])
         ->middleware('role_or_permission:owner|sales.view|sales.pos.access');
     Route::post('transactions', [SalesTransactionController::class, 'store'])
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::get('transactions/{transaction}', [SalesTransactionController::class, 'show'])
         ->whereNumber('transaction')
         ->middleware('role_or_permission:owner|sales.view|sales.pos.access');
     Route::post('transactions/{transaction}/complete', [SalesTransactionController::class, 'completeHeld'])
         ->whereNumber('transaction')
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::delete('transactions/{transaction}', [SalesTransactionController::class, 'destroyHeld'])
         ->whereNumber('transaction')
-        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+        ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
     Route::post('transactions/{transaction}/void', [SalesTransactionController::class, 'void'])
         ->whereNumber('transaction')
         ->middleware('role_or_permission:owner|sales.void');
@@ -193,25 +236,90 @@ Route::middleware([
             ->middleware('role_or_permission:owner|sales.shift.manage');
         Route::patch('tables/{table}/status', [TableManagementController::class, 'updateStatus'])
             ->whereNumber('table')
-            ->middleware(['role_or_permission:owner|sales.pos.access|sales.shift.manage', 'pos.pin.unlocked']);
+            ->middleware(['role_or_permission:owner|sales.pos.access|sales.shift.manage', 'pos.device.registered', 'pos.pin.unlocked']);
         Route::delete('tables/{table}', [TableManagementController::class, 'destroyTable'])
             ->whereNumber('table')
             ->middleware('role_or_permission:owner|sales.shift.manage');
         Route::post('tables/{table}/order', [TableManagementController::class, 'saveOrder'])
             ->whereNumber('table')
-            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
         Route::post('tables/{table}/fire-course', [TableManagementController::class, 'fireCourse'])
             ->whereNumber('table')
-            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
         Route::post('tables/{table}/move', [TableManagementController::class, 'moveTable'])
             ->whereNumber('table')
-            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
         Route::post('tables/{table}/merge', [TableManagementController::class, 'mergeTables'])
             ->whereNumber('table')
-            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
         Route::post('tables/{table}/split', [TableManagementController::class, 'splitBill'])
             ->whereNumber('table')
-            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.pin.unlocked']);
+            ->middleware(['role_or_permission:owner|sales.pos.access', 'pos.device.registered', 'pos.pin.unlocked']);
+
+        // QR Table Ordering — Staff Management & Order Approval
+        Route::get('tables/{table}/qr', [QrOrderController::class, 'showTableQr'])
+            ->whereNumber('table')
+            ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage|sales.view');
+        Route::post('tables/{table}/qr/regenerate', [QrOrderController::class, 'regenerateTableQr'])
+            ->whereNumber('table')
+            ->middleware('role_or_permission:owner|sales.shift.manage');
+        Route::patch('tables/{table}/qr/toggle', [QrOrderController::class, 'toggleTableQr'])
+            ->whereNumber('table')
+            ->middleware('role_or_permission:owner|sales.shift.manage');
+
+        Route::prefix('qr-orders')->group(function () {
+            Route::get('/', [QrOrderController::class, 'index'])
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage|sales.view');
+            Route::post('{qrOrder}/approve', [QrOrderController::class, 'approve'])
+                ->whereNumber('qrOrder')
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+            Route::post('{qrOrder}/reject', [QrOrderController::class, 'reject'])
+                ->whereNumber('qrOrder')
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+        });
+
+        // Table Reservations & Waiting List
+        Route::prefix('reservations')->group(function () {
+            Route::get('/', [TableReservationController::class, 'index'])
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage|sales.view');
+            Route::post('/', [TableReservationController::class, 'store'])
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+            Route::patch('{reservation}', [TableReservationController::class, 'update'])
+                ->whereNumber('reservation')
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+            Route::patch('{reservation}/status', [TableReservationController::class, 'updateStatus'])
+                ->whereNumber('reservation')
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+            Route::post('{reservation}/check-in', [TableReservationController::class, 'checkIn'])
+                ->whereNumber('reservation')
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+        });
+
+        Route::prefix('waitlists')->group(function () {
+            Route::get('/', [TableWaitlistController::class, 'index'])
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage|sales.view');
+            Route::post('/', [TableWaitlistController::class, 'store'])
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+            Route::patch('{waitlist}', [TableWaitlistController::class, 'update'])
+                ->whereNumber('waitlist')
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+            Route::patch('{waitlist}/status', [TableWaitlistController::class, 'updateStatus'])
+                ->whereNumber('waitlist')
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+            Route::post('{waitlist}/seat', [TableWaitlistController::class, 'seat'])
+                ->whereNumber('waitlist')
+                ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
+        });
+    });
+
+    // Kitchen Void Audit Report (Anti-Fraud Laporan Pembatalan Item Dapur)
+    Route::prefix('reports/kitchen-voids')->group(function () {
+        Route::get('/', [KitchenVoidReportController::class, 'index'])
+            ->middleware('role_or_permission:owner|sales.view|sales.void|sales.shift.manage');
+        Route::get('options', [KitchenVoidReportController::class, 'options'])
+            ->middleware('role_or_permission:owner|sales.view|sales.void|sales.shift.manage');
+        Route::get('export', [KitchenVoidReportController::class, 'export'])
+            ->middleware('role_or_permission:owner|sales.view|sales.void|sales.shift.manage');
     });
 
     // Kitchen Display System (KDS) & Incremental KOT (Gated by business module: kitchen_display)
@@ -242,4 +350,14 @@ Route::middleware([
             ->whereNumber('transaction')
             ->middleware('role_or_permission:owner|sales.pos.access|sales.shift.manage');
     });
+});
+
+// Public Guest QR Table Ordering (Tanpa auth:merchant — resolusi fail-closed ketat via opaque qr_token)
+Route::prefix('public/qr/{token}')->group(function () {
+    Route::get('menu', [PublicQrOrderController::class, 'menu'])
+        ->middleware('throttle:60,1');
+    Route::post('orders', [PublicQrOrderController::class, 'storeOrder'])
+        ->middleware('throttle:10,1');
+    Route::get('orders/{orderCode}', [PublicQrOrderController::class, 'orderStatus'])
+        ->middleware('throttle:60,1');
 });

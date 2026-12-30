@@ -1,4 +1,5 @@
 <?php
+
 // database/seeders/PlanLimitSeeder.php
 
 namespace Modules\Merchant\Database\Seeders;
@@ -16,6 +17,7 @@ class PlanLimitSeeder extends Seeder
                 'max_users' => 2,
                 'max_branches' => 1,
                 'max_warehouses' => 1,
+                'max_pos_devices' => 1,
                 'max_products' => 50,
                 'max_transactions_per_month' => 100,
             ],
@@ -23,6 +25,7 @@ class PlanLimitSeeder extends Seeder
                 'max_users' => 5,
                 'max_branches' => 1,
                 'max_warehouses' => 2,
+                'max_pos_devices' => 2,
                 'max_products' => 500,
                 'max_transactions_per_month' => 1000,
             ],
@@ -30,6 +33,7 @@ class PlanLimitSeeder extends Seeder
                 'max_users' => 20,
                 'max_branches' => 5,
                 'max_warehouses' => 5,
+                'max_pos_devices' => 5,
                 'max_products' => 5000,
                 'max_transactions_per_month' => 10000,
             ],
@@ -37,6 +41,7 @@ class PlanLimitSeeder extends Seeder
                 'max_users' => -1,
                 'max_branches' => -1,
                 'max_warehouses' => -1,
+                'max_pos_devices' => -1,
                 'max_products' => -1,
                 'max_transactions_per_month' => -1,
             ],
@@ -44,15 +49,22 @@ class PlanLimitSeeder extends Seeder
 
         foreach ($limits as $planCode => $planLimits) {
             $planId = DB::table('plans')->where('code', $planCode)->value('id');
+            if (! $planId) {
+                continue;
+            }
 
             foreach ($planLimits as $key => $value) {
-                DB::table('plan_limits')->insert([
-                    'plan_id' => $planId,
-                    'limit_key' => $key,
-                    'limit_value' => $value,
-                    'created_at' => now(),
-                    'updated_at' => now(),
-                ]);
+                DB::table('plan_limits')->updateOrInsert(
+                    [
+                        'plan_id' => $planId,
+                        'limit_key' => $key,
+                    ],
+                    [
+                        'limit_value' => $value,
+                        'updated_at' => now(),
+                        'created_at' => now(),
+                    ]
+                );
             }
         }
     }

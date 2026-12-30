@@ -5,6 +5,7 @@ namespace Modules\Permission\Database\Seeders;
 use Illuminate\Database\Seeder;
 use Modules\Permission\Models\Permission;
 use Modules\Permission\Services\PermissionCatalogService;
+use Spatie\Permission\PermissionRegistrar;
 
 class PermissionSeeder extends Seeder
 {
@@ -24,8 +25,6 @@ class PermissionSeeder extends Seeder
     {
         $permissions = $this->permissions();
 
-        $this->permissionCatalogService->forget();
-
         foreach ($permissions as $permission) {
             Permission::updateOrCreate(
                 [
@@ -39,6 +38,9 @@ class PermissionSeeder extends Seeder
                 ]
             );
         }
+
+        $this->permissionCatalogService->forget();
+        app(PermissionRegistrar::class)->forgetCachedPermissions();
 
         return count($permissions);
     }
@@ -240,6 +242,8 @@ class PermissionSeeder extends Seeder
             // Sales & POS
             // ------------------------------------------------
             ['group' => 'sales', 'name' => 'sales.pos.access',        'module_code' => 'sales', 'display_name' => 'Akses Kasir POS'],
+            ['group' => 'sales', 'name' => 'sales.device.view',       'module_code' => 'sales', 'display_name' => 'Lihat Perangkat Kasir'],
+            ['group' => 'sales', 'name' => 'sales.device.manage',     'module_code' => 'sales', 'display_name' => 'Kelola Perangkat Kasir'],
             ['group' => 'sales', 'name' => 'sales.shift.manage',      'module_code' => 'sales', 'display_name' => 'Kelola Shift Kasir'],
             ['group' => 'sales', 'name' => 'sales.view',              'module_code' => 'sales', 'display_name' => 'Lihat Riwayat Penjualan'],
             ['group' => 'sales', 'name' => 'sales.void',              'module_code' => 'sales', 'display_name' => 'Batalkan Transaksi Penjualan'],

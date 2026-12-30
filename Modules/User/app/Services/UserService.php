@@ -21,6 +21,7 @@ class UserService extends BaseService
 {
     public function __construct(
         private readonly LimitResolver $limitResolver,
+        private readonly ?SingleSessionService $singleSessionService = null,
     ) {}
 
     public function list(array $filters = []): LengthAwarePaginator
@@ -227,6 +228,10 @@ class UserService extends BaseService
                 $user->save();
             }
 
+            if (! $targetActive) {
+                $this->sessionService()->forceLogoutUser($user, SingleSessionService::REASON_ACCOUNT_DISABLED);
+            }
+
             return $user->load(['roles', 'branches', 'warehouses']);
         });
     }
@@ -238,6 +243,7 @@ class UserService extends BaseService
         $this->ensureNotSelfAction($user, 'Anda tidak dapat menghapus akun Anda sendiri.');
         $this->ensureNotLastOwner($user, 'Tidak dapat menghapus satu-satunya akun Owner aktif.');
 
+        $this->sessionService()->forceLogoutUser($user, SingleSessionService::REASON_ACCOUNT_DISABLED);
         $user->delete();
     }
 
@@ -248,6 +254,19 @@ class UserService extends BaseService
         $user->update([
             'password' => Hash::make($password),
         ]);
+
+        $this->sessionService()->forceLogoutUser($user, SingleSessionService::REASON_FORCE_LOGGED_OUT);
+    }
+
+    public function forceLogout(int $userId): User
+    {
+        $user = $this->findOrFail($userId);
+
+        $this->ensureNotSelfAction($user, 'Gunakan tombol Keluar untuk mengakhiri sesi Anda sendiri.');
+
+        $this->sessionService()->forceLogoutUser($user, SingleSessionService::REASON_FORCE_LOGGED_OUT);
+
+        return $user->fresh(['roles', 'branches', 'warehouses']);
     }
 
     /**
@@ -366,6 +385,11 @@ class UserService extends BaseService
         }
 
         $user->warehouses()->sync($pivotData);
+    }
+
+    private function sessionService(): SingleSessionService
+    {
+        return $this->singleSessionService ?? app(SingleSessionService::class);
     }
 
     private function ensureWithinUserQuota(): void

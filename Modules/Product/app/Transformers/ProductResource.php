@@ -72,6 +72,22 @@ class ProductResource extends JsonResource
             'min_stock' => $this->min_stock,
             'weight' => $this->weight,
             'is_active' => (bool) $this->is_active,
+            'can_change_type' => $this->when(
+                array_key_exists('can_change_type', $this->resource->getAttributes()),
+                fn () => (bool) $this->can_change_type,
+            ),
+            'type_lock_reason' => $this->when(
+                array_key_exists('type_lock_reason', $this->resource->getAttributes()),
+                fn () => $this->type_lock_reason,
+            ),
+            'can_edit_unit_conversion' => $this->when(
+                array_key_exists('can_edit_unit_conversion', $this->resource->getAttributes()),
+                fn () => (bool) $this->can_edit_unit_conversion,
+            ),
+            'unit_conversion_lock_reason' => $this->when(
+                array_key_exists('unit_conversion_lock_reason', $this->resource->getAttributes()),
+                fn () => $this->unit_conversion_lock_reason,
+            ),
             'images' => $this->whenLoaded('images', fn () => $this->images->map(fn ($image) => [
                 'id' => $image->id,
                 'url' => Storage::disk('public')->url($image->path),

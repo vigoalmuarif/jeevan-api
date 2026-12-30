@@ -49,12 +49,174 @@ class ProductService
 
     public function find(int $id): Product
     {
-        $product = $this->detailQuery($this->requireMerchant())->findOrFail($id);
+        $merchantId = $this->requireMerchant();
+        $product = $this->detailQuery($merchantId)->findOrFail($id);
         if ($this->hasTable('product_modifier_groups')) {
             $product->load(['modifierGroups.options']);
         }
 
+        $lockReason = $this->resolveTypeChangeLockReason((int) $product->id, $merchantId);
+        $product->setAttribute('can_change_type', $lockReason === null);
+        $product->setAttribute('type_lock_reason', $lockReason);
+
+        $variantIds = $product->variants->pluck('id')->map(fn ($vid) => (int) $vid)->all();
+        $conversionLockReason = app(ProductVariantUnitService::class)->resolveConversionLockReason($merchantId, $variantIds);
+        $product->setAttribute('can_edit_unit_conversion', $conversionLockReason === null);
+        $product->setAttribute('unit_conversion_lock_reason', $conversionLockReason);
+
         return $product;
+    }
+
+    /**
+     * Cek apakah jenis produk (`type`) masih aman diubah.
+     * Mengembalikan null jika belum pernah dipakai (aman diubah), atau pesan alasan penguncian.
+     */
+    public function resolveTypeChangeLockReason(int $productId, int $merchantId): ?string
+    {
+        $variantIds = DB::table('product_variants')
+            ->where('merchant_id', $merchantId)
+            ->where('product_id', $productId)
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+
+        $unitIds = empty($variantIds)
+            ? []
+            : DB::table('product_variant_units')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('product_variant_id', $variantIds)
+                ->pluck('id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+
+        // 1. Mutasi stok atau saldo fisik gudang != 0
+        if (! empty($variantIds)) {
+            if ($this->hasTable('stock_mutations')) {
+                $hasMutations = DB::table('stock_mutations')
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('product_variant_id', $variantIds)
+                    ->exists();
+                if ($hasMutations) {
+                    return 'Jenis produk tidak dapat diubah karena sudah memiliki riwayat mutasi stok.';
+                }
+            }
+
+            if ($this->hasTable('warehouse_stocks')) {
+                $hasStock = DB::table('warehouse_stocks')
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('product_variant_id', $variantIds)
+                    ->where('quantity', '<>', 0)
+                    ->exists();
+                if ($hasStock) {
+                    return 'Jenis produk tidak dapat diubah karena masih memiliki saldo stok di gudang.';
+                }
+            }
+        }
+
+        // 2. Resep / BOM (sebagai menu jadi maupun bahan baku di resep / modifier)
+        if (! empty($variantIds) && $this->hasTable('product_recipes')) {
+            $hasRecipe = DB::table('product_recipes')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('product_variant_id', $variantIds)
+                ->whereNull('deleted_at')
+                ->exists();
+            if ($hasRecipe) {
+                return 'Jenis produk tidak dapat diubah karena sudah memiliki resep.';
+            }
+        }
+
+        if (! empty($unitIds) && $this->hasTable('product_recipe_items')) {
+            $usedAsIngredient = DB::table('product_recipe_items')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('ingredient_variant_unit_id', $unitIds)
+                ->exists();
+            if ($usedAsIngredient) {
+                return 'Jenis produk tidak dapat diubah karena sudah digunakan sebagai bahan baku pada resep.';
+            }
+        }
+
+        if (! empty($unitIds) && $this->hasTable('modifier_option_recipes')) {
+            $usedInModifierRecipe = DB::table('modifier_option_recipes')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('ingredient_variant_unit_id', $unitIds)
+                ->exists();
+            if ($usedInModifierRecipe) {
+                return 'Jenis produk tidak dapat diubah karena sudah digunakan pada resep modifier.';
+            }
+        }
+
+        // 3. Paket / Bundle
+        if ($this->hasTable('product_bundles')) {
+            $isBundle = DB::table('product_bundles')
+                ->where('merchant_id', $merchantId)
+                ->where('product_id', $productId)
+                ->whereNull('deleted_at')
+                ->exists();
+            if ($isBundle) {
+                return 'Jenis produk tidak dapat diubah karena terdaftar sebagai paket/combo.';
+            }
+        }
+
+        if (! empty($variantIds) && $this->hasTable('product_bundle_items')) {
+            $inBundle = DB::table('product_bundle_items')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('product_variant_id', $variantIds)
+                ->exists();
+            if ($inBundle) {
+                return 'Jenis produk tidak dapat diubah karena sudah menjadi komponen paket/combo.';
+            }
+        }
+
+        // 4. Transaksi Penjualan / POS
+        if (! empty($variantIds) && $this->hasTable('sales_transaction_items')) {
+            $hasSales = DB::table('sales_transaction_items')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('product_variant_id', $variantIds)
+                ->exists();
+            if ($hasSales) {
+                return 'Jenis produk tidak dapat diubah karena sudah tercatat pada transaksi penjualan.';
+            }
+        }
+
+        if (! empty($variantIds) && $this->hasTable('sales_transaction_item_components')) {
+            $hasBundleSales = DB::table('sales_transaction_item_components')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('product_variant_id', $variantIds)
+                ->exists();
+            if ($hasBundleSales) {
+                return 'Jenis produk tidak dapat diubah karena sudah tercatat pada transaksi paket penjualan.';
+            }
+        }
+
+        // 5. Dokumen Pembelian (PO, GR, PR)
+        if (! empty($variantIds)) {
+            foreach (['purchase_order_items', 'goods_receipt_items', 'purchase_request_items'] as $purchaseTable) {
+                if ($this->hasTable($purchaseTable)) {
+                    $hasPurchase = DB::table($purchaseTable)
+                        ->where('merchant_id', $merchantId)
+                        ->whereIn('product_variant_id', $variantIds)
+                        ->exists();
+                    if ($hasPurchase) {
+                        return 'Jenis produk tidak dapat diubah karena sudah tercatat pada dokumen pembelian.';
+                    }
+                }
+            }
+
+            // 6. Dokumen Inventori lain (Adjustment, Transfer, Opname, Stock Request)
+            foreach (['stock_adjustment_items', 'stock_transfer_items', 'stock_opname_items', 'stock_request_items'] as $invTable) {
+                if ($this->hasTable($invTable)) {
+                    $hasInvDoc = DB::table($invTable)
+                        ->where('merchant_id', $merchantId)
+                        ->whereIn('product_variant_id', $variantIds)
+                        ->exists();
+                    if ($hasInvDoc) {
+                        return 'Jenis produk tidak dapat diubah karena sudah tercatat pada dokumen inventori.';
+                    }
+                }
+            }
+        }
+
+        return null;
     }
 
     public function create(array $data): Product
@@ -143,14 +305,24 @@ class ProductService
             return $this->runWithSlugRetry(function (?string $forcedSlug) use ($id, $data, $merchantId, &$storedImagePaths): Product {
                 return DB::transaction(function () use ($id, $data, $merchantId, &$storedImagePaths, $forcedSlug): Product {
                     $product = Product::query()->where('merchant_id', $merchantId)->lockForUpdate()->findOrFail($id);
-                    if (array_key_exists('type', $data) && $data['type'] !== $product->type) {
-                        throw ValidationException::withMessages([
-                            'type' => 'Jenis produk tidak dapat diubah setelah produk dibuat.',
-                        ]);
+                    $typeChanged = array_key_exists('type', $data) && $data['type'] !== $product->type;
+                    if ($typeChanged) {
+                        $lockReason = $this->resolveTypeChangeLockReason((int) $product->id, $merchantId);
+                        if ($lockReason !== null) {
+                            throw ValidationException::withMessages([
+                                'type' => $lockReason,
+                            ]);
+                        }
                     }
                     $oldName = $product->name;
                     $this->assertMasterReferences($data, $merchantId);
                     $product->fill($this->productAttributes($data, false));
+                    if ($typeChanged) {
+                        $product->type = $data['type'];
+                        if ($data['type'] === 'service') {
+                            $product->track_stock = false;
+                        }
+                    }
                     if ($forcedSlug !== null) {
                         $product->slug = $forcedSlug;
                     } elseif (isset($data['name']) && $data['name'] !== $oldName) {
@@ -162,10 +334,12 @@ class ProductService
                     if (array_key_exists('category_ids', $data)) {
                         $this->syncCategories($product, $data['category_ids']);
                     }
-                    if (array_key_exists('supplier_ids', $data)) {
+                    if ($typeChanged && $product->type === 'service') {
+                        $this->syncSuppliers($product, [], $merchantId);
+                    } elseif (array_key_exists('supplier_ids', $data)) {
                         $this->syncSuppliers($product, $data['supplier_ids'], $merchantId);
                     }
-                    if (array_key_exists('is_active', $data) || array_key_exists('can_be_sold', $data)) {
+                    if ($typeChanged || array_key_exists('is_active', $data) || array_key_exists('can_be_sold', $data)) {
                         $this->assortmentService->refreshVariants($product->variants()->pluck('id')->all());
                     }
 

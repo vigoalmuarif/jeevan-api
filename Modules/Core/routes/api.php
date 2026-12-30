@@ -2,6 +2,7 @@
 
 use Illuminate\Support\Facades\Route;
 use Modules\Core\Http\Controllers\CashBankAccountController;
+use Modules\Core\Http\Controllers\CashLedgerController;
 use Modules\Core\Http\Controllers\DocumentNumberSeriesController;
 use Modules\Core\Http\Controllers\GeneralSettingController;
 use Modules\Core\Http\Controllers\PaymentMethodController;
@@ -58,6 +59,24 @@ Route::middleware([
     Route::get('payment-methods/options', [PaymentMethodController::class, 'options']);
     Route::get('reason-codes/options', [ReasonCodeController::class, 'options']);
     Route::get('settings/pricing-defaults', [GeneralSettingController::class, 'pricingDefaults']);
+});
+
+Route::middleware([
+    'resolve.merchant',
+    'merchant.active',
+    'auth:merchant',
+])->prefix('cash-transactions')->group(function () {
+    Route::get('/', [CashLedgerController::class, 'index'])
+        ->middleware('role_or_permission:owner|core.setting.view|sales.view|purchase.payment.view');
+    Route::get('/export', [CashLedgerController::class, 'export'])
+        ->middleware('role_or_permission:owner|core.setting.view|sales.view|purchase.payment.view');
+    Route::post('/', [CashLedgerController::class, 'store'])
+        ->middleware('role_or_permission:owner|core.setting.update|sales.shift.manage|purchase.payment.create');
+    Route::post('/transfer', [CashLedgerController::class, 'transfer'])
+        ->middleware('role_or_permission:owner|core.setting.update|sales.shift.manage|purchase.payment.create');
+    Route::post('/{transaction}/void', [CashLedgerController::class, 'void'])
+        ->whereNumber('transaction')
+        ->middleware('role_or_permission:owner|core.setting.update|sales.void|purchase.payment.void');
 });
 
 Route::middleware([

@@ -36,6 +36,11 @@ class CashierShift extends BaseModel
         return $this->belongsTo(Branch::class);
     }
 
+    public function posDevice(): BelongsTo
+    {
+        return $this->belongsTo(PosDevice::class, 'pos_device_id');
+    }
+
     public function user(): BelongsTo
     {
         return $this->belongsTo(User::class);

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\Feature\Sales;
 
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -13,6 +14,7 @@ use Modules\Inventory\Enums\MutationType;
 use Modules\Inventory\Services\StockService;
 use Modules\Merchant\Models\Merchant;
 use Modules\Product\Services\ProductRecipeService;
+use Modules\Sales\Services\PosCatalogService;
 use Modules\Sales\Services\SalesTransactionService;
 use Modules\User\Models\User;
 use Tests\TestCase;
@@ -20,9 +22,13 @@ use Tests\TestCase;
 class ProductRecipeBomTest extends TestCase
 {
     private Merchant $merchantA;
+
     private Merchant $merchantB;
+
     private ProductRecipeService $recipeService;
+
     private SalesTransactionService $salesService;
+
     private StockService $stockService;
 
     protected function setUp(): void
@@ -259,6 +265,55 @@ class ProductRecipeBomTest extends TestCase
         $this->assertSame(-18.0, (float) $kopiStock);
     }
 
+    public function test_pos_catalog_and_stocks_compute_recipe_available_portions_from_ingredients(): void
+    {
+        // Stok awal bahan baku di Gudang Bar: 100g Biji Kopi & 1000ml Susu
+        // Resep Es Kopi Susu: 18g Biji Kopi (maks 5 cup) + 150ml Susu (maks 6 cup) => bottleneck = 5 cup
+        DB::transaction(function () {
+            $this->stockService->recordMutation(1, 20, 100, MutationType::PurchaseReceipt->value, 200, 'gr', 1, 'GR-101');
+            $this->stockService->recordMutation(1, 30, 1000, MutationType::PurchaseReceipt->value, 20, 'gr', 1, 'GR-101');
+        });
+
+        $recipe = $this->recipeService->upsertForVariant(10, [
+            'yield_qty' => 1,
+            'items' => [
+                ['ingredient_variant_unit_id' => 200, 'quantity' => 18, 'waste_percent' => 0],
+                ['ingredient_variant_unit_id' => 300, 'quantity' => 150, 'waste_percent' => 0],
+            ],
+        ]);
+
+        $this->assertSame(5, $recipe['estimated_available_portions']);
+
+        $posCatalogService = app(PosCatalogService::class);
+        $catalog = $posCatalogService->catalog(['branch_id' => 1]);
+        $item = collect($catalog['data'])->firstWhere('product_variant_id', 10);
+
+        $this->assertNotNull($item);
+        $this->assertTrue($item['has_recipe']);
+        $this->assertSame(0.0, (float) $item['on_hand_stock']);
+        $this->assertSame(5.0, (float) $item['available_stock']);
+
+        $stocks = $posCatalogService->stocks(1, [10]);
+        $this->assertSame(5.0, (float) $stocks[10]);
+
+        // Jual 2 cup -> sisa Biji Kopi 64g (maks 3 cup) & Susu 700ml (maks 4 cup) => estimasi 3 cup
+        $this->salesService->create([
+            'branch_id' => 1,
+            'cashier_shift_id' => 1,
+            'status' => 'completed',
+            'order_type' => 'takeaway',
+            'items' => [
+                ['product_variant_unit_id' => 100, 'quantity' => 2],
+            ],
+            'payments' => [
+                ['payment_method' => 'cash', 'amount' => 50000],
+            ],
+        ]);
+
+        $stocksAfterSale = $posCatalogService->stocks(1, [10]);
+        $this->assertSame(3.0, (float) $stocksAfterSale[10]);
+    }
+
     public function test_cross_merchant_isolation_for_recipes(): void
     {
         $this->recipeService->upsertForVariant(10, [
@@ -272,7 +327,7 @@ class ProductRecipeBomTest extends TestCase
         $listB = $this->recipeService->listVariantsWithRecipeSummary();
         $this->assertCount(0, $listB['data']);
 
-        $this->expectException(\Illuminate\Database\Eloquent\ModelNotFoundException::class);
+        $this->expectException(ModelNotFoundException::class);
         $this->recipeService->showForVariant(10);
     }
 
@@ -395,6 +450,36 @@ class ProductRecipeBomTest extends TestCase
             $table->timestamp('resolved_at')->nullable();
             $table->timestamps();
         });
+        Schema::create('categories', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id')->nullable();
+            $table->string('name');
+            $table->timestamps();
+            $table->softDeletes();
+        });
+        Schema::create('product_categories', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('product_id');
+            $table->unsignedBigInteger('category_id');
+            $table->boolean('is_primary')->default(false);
+            $table->timestamps();
+        });
+        Schema::create('product_images', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id')->nullable();
+            $table->unsignedBigInteger('product_id');
+            $table->string('path');
+            $table->unsignedSmallInteger('sort_order')->default(0);
+            $table->timestamps();
+        });
+        Schema::create('product_variant_images', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id')->nullable();
+            $table->unsignedBigInteger('product_variant_id');
+            $table->string('path');
+            $table->unsignedSmallInteger('sort_order')->default(0);
+            $table->timestamps();
+        });
         Schema::create('modifier_groups', function (Blueprint $table) {
             $table->id();
             $table->unsignedBigInteger('merchant_id');
@@ -403,6 +488,7 @@ class ProductRecipeBomTest extends TestCase
             $table->boolean('is_required')->default(false);
             $table->unsignedSmallInteger('min_select')->default(0);
             $table->unsignedSmallInteger('max_select')->default(1);
+            $table->unsignedSmallInteger('sort_order')->default(0);
             $table->boolean('is_active')->default(true);
             $table->timestamps();
             $table->softDeletes();

@@ -33,12 +33,14 @@ class User extends Authenticatable
         'password',
         'pos_pin',
         'remember_token',
+        'active_session_id',
     ];
 
     protected $casts = [
         'email_verified_at' => 'datetime',
         'last_login_at' => 'datetime',
         'pos_pin_updated_at' => 'datetime',
+        'active_session_started_at' => 'datetime',
         'password' => 'hashed',
         'is_active' => 'boolean',
         'is_all_branches' => 'boolean',

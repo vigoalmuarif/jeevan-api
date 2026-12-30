@@ -23,6 +23,7 @@ class DiningTable extends BaseModel
             'guest_count' => 'integer',
             'sort_order' => 'integer',
             'is_active' => 'boolean',
+            'qr_enabled' => 'boolean',
         ];
     }
 

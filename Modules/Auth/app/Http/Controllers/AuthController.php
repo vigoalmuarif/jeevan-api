@@ -5,15 +5,8 @@ namespace Modules\Auth\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Modules\Auth\Http\Requests\LoginRequest;
-use Modules\Auth\Http\Requests\SelectBranchRequest;
 use Modules\Auth\Services\AuthService;
-use Modules\Operational\Models\Branch;
-use Modules\Operational\Transformers\BranchResource;
 use Modules\Core\Abstracts\BaseController;
-use Modules\Core\Helpers\MerchantContext;
-use Modules\Merchant\Models\Merchant;
-use Modules\Merchant\Transformers\MerchantResource;
-use Modules\User\Transformers\UserResource;
 
 class AuthController extends BaseController
 {
@@ -25,7 +18,6 @@ class AuthController extends BaseController
     {
         $result = $this->authService->login($request->validated());
 
-
         return $this->success($result, 'Login successful.');
     }
 
@@ -34,6 +26,13 @@ class AuthController extends BaseController
         $user = $authService->getAccessible($request->user('merchant'));
 
         return $this->success($user);
+    }
+
+    public function sessionCheck(Request $request): JsonResponse
+    {
+        $payload = $this->authService->sessionCheck($request);
+
+        return $this->success($payload);
     }
 
     public function logout(Request $request): JsonResponse

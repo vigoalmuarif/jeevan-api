@@ -10,7 +10,9 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
+use Modules\Core\Enums\CashTransactionType;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Services\CashLedgerService;
 use Modules\Core\Support\DataTableConfig;
 use Modules\Core\Support\ServerSideTable;
 use Modules\Inventory\Enums\MutationType;
@@ -34,7 +36,7 @@ class PurchaseReturnService
     private const HEADER_FIELDS = [
         'branch_id', 'supplier_id', 'warehouse_id', 'goods_receipt_id',
         'purchase_invoice_id', 'return_date', 'settlement_method',
-        'refund_method', 'refund_account_name', 'refund_reference_number', 'refund_received_at',
+        'refund_method', 'refund_cash_bank_account_id', 'refund_account_name', 'refund_reference_number', 'refund_received_at',
         'reason_code', 'notes',
     ];
 
@@ -44,6 +46,7 @@ class PurchaseReturnService
         private readonly StockBatchService $stockBatches,
         private readonly PurchasePaymentService $payments,
         private readonly SupplierCreditService $supplierCredits,
+        private readonly CashLedgerService $cashLedger,
     ) {}
 
     public function getPaginated(Request $request): LengthAwarePaginator
@@ -292,14 +295,38 @@ class PurchaseReturnService
                 );
             }
 
-            // Jika settlement_method adalah pengembalian dana tunai/transfer (GAP-PURCHASE-02 Fase 1),
-            // catat nilai refund, metode, akun tujuan, nomor referensi, dan tanggal penerimaan dana.
+            // Jika settlement_method adalah pengembalian dana tunai/transfer (GAP-PURCHASE-02 Fase 1 & 2),
+            // catat nilai refund, metode, akun tujuan, nomor referensi, tanggal penerimaan dana, serta mutasi Kas & Bank.
             if ($return->settlement_method === SettlementMethod::CashRefund && bccomp((string) $return->grand_total, '0', 4) > 0) {
-                $return->forceFill([
-                    'refund_method' => $return->refund_method ?: 'cash',
+                $refundMethod = $return->refund_method ?: 'cash';
+                $refundAccountId = Schema::hasColumn('purchase_returns', 'refund_cash_bank_account_id') && $return->refund_cash_bank_account_id
+                    ? (int) $return->refund_cash_bank_account_id
+                    : $this->cashLedger->resolveDefaultAccountId((int) $return->merchant_id, $refundMethod);
+
+                $fillData = [
+                    'refund_method' => $refundMethod,
                     'refund_received_at' => $return->refund_received_at ?? $return->return_date ?? today(),
                     'refund_amount' => $return->grand_total,
-                ]);
+                ];
+                if (Schema::hasColumn('purchase_returns', 'refund_cash_bank_account_id') && $refundAccountId) {
+                    $fillData['refund_cash_bank_account_id'] = $refundAccountId;
+                }
+                $return->forceFill($fillData);
+
+                if ($refundAccountId && Schema::hasTable('cash_transactions')) {
+                    $this->cashLedger->recordMutation(
+                        accountId: $refundAccountId,
+                        direction: 'in',
+                        type: CashTransactionType::PurchaseRefund,
+                        amount: (float) $return->grand_total,
+                        branchId: $return->branch_id ? (int) $return->branch_id : null,
+                        category: 'Refund Retur Pembelian',
+                        description: "Penerimaan refund retur pembelian {$return->document_number}",
+                        referenceType: 'purchase_return',
+                        referenceId: (int) $return->id,
+                        referenceNumber: (string) $return->document_number,
+                    );
+                }
             }
 
             $return->forceFill([
@@ -376,6 +403,9 @@ class PurchaseReturnService
             }
 
             if ($return->settlement_method === SettlementMethod::CashRefund) {
+                if (Schema::hasTable('cash_transactions')) {
+                    $this->cashLedger->reverseByReference('purchase_return', (int) $return->id, $reason);
+                }
                 $return->forceFill(['refund_amount' => null]);
             }
 

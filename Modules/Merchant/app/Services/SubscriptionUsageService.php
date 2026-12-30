@@ -17,6 +17,7 @@ class SubscriptionUsageService extends BaseService
         'max_users' => 'Staf / Pengguna',
         'max_branches' => 'Cabang / Outlet',
         'max_warehouses' => 'Gudang Fisik',
+        'max_pos_devices' => 'Perangkat Kasir (POS)',
         'max_products' => 'Produk',
         'max_transactions_per_month' => 'Transaksi Bulan Ini',
     ];
@@ -138,6 +139,14 @@ class SubscriptionUsageService extends BaseService
                 ->count()
             : 0;
 
+        $posDevicesCount = Schema::hasTable('pos_devices')
+            ? DB::table('pos_devices')
+                ->where('merchant_id', $merchantId)
+                ->when(Schema::hasColumn('pos_devices', 'deleted_at'), fn ($q) => $q->whereNull('deleted_at'))
+                ->when(Schema::hasColumn('pos_devices', 'status'), fn ($q) => $q->whereIn('status', ['pending', 'active', 'suspended']))
+                ->count()
+            : 0;
+
         $productsCount = Schema::hasTable('products')
             ? DB::table('products')
                 ->where('merchant_id', $merchantId)
@@ -168,6 +177,7 @@ class SubscriptionUsageService extends BaseService
             'max_users' => $usersCount,
             'max_branches' => $branchesCount,
             'max_warehouses' => $warehousesCount,
+            'max_pos_devices' => $posDevicesCount,
             'max_products' => $productsCount,
             'max_transactions_per_month' => $transactionsCount,
         ];

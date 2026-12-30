@@ -23,6 +23,7 @@ class TableManagementService
         private readonly SalesTransactionService $txService,
         private readonly KitchenDisplayService $kdsService,
         private readonly PosPinService $pinService,
+        private readonly TableReservationService $reservationService,
     ) {}
 
     /**
@@ -74,8 +75,16 @@ class TableManagementService
             ->all();
         $kdsSummaryByCode = $this->kdsService->batchTableKdsSummary($merchantId, $branchId, $occupiedCodes);
 
+        // Batch-load reservasi mendatang hari ini per meja (1 query, ZERO N+1)
+        $allTableIds = $tableModels->pluck('id')->map(fn ($id) => (int) $id)->values()->all();
+        $upcomingByTableId = $this->reservationService->batchUpcomingForTables($merchantId, $branchId, $allTableIds);
+
         $tables = $tableModels
-            ->map(fn (DiningTable $t) => $this->formatTable($t, $kdsSummaryByCode[(string) $t->code] ?? null))
+            ->map(fn (DiningTable $t) => $this->formatTable(
+                $t,
+                $kdsSummaryByCode[(string) $t->code] ?? null,
+                $upcomingByTableId[(int) $t->id] ?? null,
+            ))
             ->values()
             ->all();
 
@@ -764,9 +773,10 @@ class TableManagementService
 
     /**
      * @param  array{pending: int, preparing: int, ready: int, total_active: int}|null  $kdsSummary
+     * @param  array{id: int, reservation_code: string, guest_name: string, guest_count: int, reserved_at: string, status: string}|null  $upcomingReservation
      * @return array<string, mixed>
      */
-    private function formatTable(DiningTable $table, ?array $kdsSummary = null): array
+    private function formatTable(DiningTable $table, ?array $kdsSummary = null, ?array $upcomingReservation = null): array
     {
         $tx = $table->relationLoaded('activeTransaction') ? $table->activeTransaction : null;
 
@@ -784,6 +794,8 @@ class TableManagementService
             'guest_count' => $table->guest_count !== null ? (int) $table->guest_count : null,
             'sort_order' => (int) $table->sort_order,
             'is_active' => (bool) $table->is_active,
+            'qr_token' => $table->qr_token ?? null,
+            'qr_enabled' => (bool) ($table->qr_enabled ?? true),
             'active_transaction' => $tx ? [
                 'id' => (int) $tx->id,
                 'transaction_number' => (string) $tx->transaction_number,
@@ -794,6 +806,7 @@ class TableManagementService
                 'created_at' => $tx->created_at?->toIso8601String(),
             ] : null,
             'kds_summary' => $kdsSummary,
+            'upcoming_reservation' => $upcomingReservation,
         ];
     }
 

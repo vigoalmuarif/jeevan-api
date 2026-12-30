@@ -89,6 +89,16 @@ class UserController extends BaseController
         return $this->success(null, 'Password staf berhasil direset.');
     }
 
+    public function forceLogout(Request $request, int $user): JsonResponse
+    {
+        $model = $this->userService->forceLogout($user);
+
+        return $this->success(
+            UserResource::make($model)->resolve($request),
+            'Sesi aktif staf berhasil diputus.'
+        );
+    }
+
     public function updatePosPin(UpdateUserPosPinRequest $request, int $user): JsonResponse
     {
         $model = $this->userService->updatePosPin($user, $request->validated());
