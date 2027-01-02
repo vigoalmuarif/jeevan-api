@@ -69,6 +69,7 @@ class UpdateProductRequest extends BaseFormRequest
             'track_stock' => ['sometimes', 'boolean'],
             'can_be_sold' => ['sometimes', 'boolean'],
             'can_be_purchased' => ['sometimes', 'boolean'],
+            'send_to_kitchen' => ['sometimes', 'boolean'],
             'is_taxable' => ['sometimes', 'boolean'],
             'tax_id' => Schema::hasTable('taxes')
                 ? [

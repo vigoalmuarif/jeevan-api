@@ -384,13 +384,13 @@ class GeneralAndDocumentSeriesTest extends TestCase
         [$merchantA, $ownerA] = $this->createMerchantWithUser('owner', true);
         [, $ownerB] = $this->createMerchantWithUser('owner', true);
 
-        // GET auto-seeds 13 seri standar
+        // GET auto-seeds 15 seri standar (Sales, Purchase, Inventory, Finance)
         $listRes = $this->actingAs($ownerA, 'merchant')
             ->getJson('/api/document-series')
             ->assertOk();
 
         $seriesList = $listRes->json('data');
-        $this->assertCount(13, $seriesList);
+        $this->assertCount(15, $seriesList);
 
         $poSeries = collect($seriesList)->firstWhere('document_type', 'purchase_order');
         $posSeries = collect($seriesList)->firstWhere('document_type', 'sales_transaction');

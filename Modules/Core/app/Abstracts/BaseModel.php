@@ -3,6 +3,7 @@
 namespace Modules\Core\Abstracts;
 
 use Illuminate\Database\Eloquent\Model;
+use Modules\Core\Helpers\SchemaCache;
 
 abstract class BaseModel extends Model
 {
@@ -13,6 +14,18 @@ abstract class BaseModel extends Model
         return [
             'metadata' => 'array',
         ];
+    }
+
+    /**
+     * Avoid per-request pg_attribute / information_schema queries when checking $guarded columns.
+     */
+    protected function isGuardableColumn($key)
+    {
+        if (! app()->runningUnitTests()) {
+            return SchemaCache::hasColumn($this->getTable(), (string) $key, $this->getConnectionName());
+        }
+
+        return parent::isGuardableColumn($key);
     }
 
     public static function clearGuardableColumnsCache(): void

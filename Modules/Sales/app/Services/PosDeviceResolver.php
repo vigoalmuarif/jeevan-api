@@ -7,9 +7,9 @@ namespace Modules\Sales\Services;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cookie;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Merchant\Models\Merchant;
 use Modules\Sales\Enums\PosDeviceStatus;
 use Modules\Sales\Models\PosDevice;
@@ -118,7 +118,7 @@ class PosDeviceResolver
     ): array {
         $enforcementEnabled = (bool) config('sales.pos_device.enforce', true);
 
-        if (! Schema::hasTable('pos_devices')) {
+        if (! SchemaCache::hasTable('pos_devices')) {
             return [
                 'is_registered' => false,
                 'status' => 'unregistered',
@@ -345,7 +345,7 @@ class PosDeviceResolver
         ?Request $request = null,
         array $metadata = [],
     ): void {
-        if (! Schema::hasTable('pos_device_events')) {
+        if (! SchemaCache::hasTable('pos_device_events')) {
             return;
         }
 
@@ -386,7 +386,7 @@ class PosDeviceResolver
             return false;
         }
 
-        if (! Schema::hasColumn('users', 'active_session_id')) {
+        if (! SchemaCache::hasColumn('users', 'active_session_id')) {
             return true;
         }
 

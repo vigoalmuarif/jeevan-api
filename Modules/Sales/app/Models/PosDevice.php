@@ -6,10 +6,12 @@ namespace Modules\Sales\Models;
 
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Modules\Core\Abstracts\BaseModel;
 use Modules\Core\Traits\BelongsToMerchant;
 use Modules\Operational\Models\Branch;
+use Modules\Sales\Enums\PosCustomerDisplayStatus;
 use Modules\Sales\Enums\PosDeviceStatus;
 use Modules\User\Models\User;
 
@@ -78,6 +80,13 @@ class PosDevice extends BaseModel
     public function shifts(): HasMany
     {
         return $this->hasMany(CashierShift::class, 'pos_device_id');
+    }
+
+    public function activeCustomerDisplay(): HasOne
+    {
+        return $this->hasOne(PosCustomerDisplay::class, 'pos_device_id')
+            ->where('pos_customer_displays.status', PosCustomerDisplayStatus::Active->value)
+            ->orderByDesc('pos_customer_displays.id');
     }
 
     public function hasValidPairingCode(): bool

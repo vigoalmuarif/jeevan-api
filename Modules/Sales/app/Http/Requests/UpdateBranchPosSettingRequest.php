@@ -29,6 +29,7 @@ class UpdateBranchPosSettingRequest extends FormRequest
             'enabled_order_types.*' => ['string', Rule::in(PosIndustryPresets::allowedFnbOrderTypes())],
             'payment_flow' => ['nullable', 'string', Rule::in(PosIndustryPresets::allowedPaymentFlows())],
             'auto_cleaning_after_payment' => ['nullable', 'boolean'],
+            'enable_kitchen_display' => ['nullable', 'boolean'],
             'channel_price_lists' => ['nullable', 'array'],
             'channel_price_lists.dine_in' => ['nullable', 'integer', 'min:1'],
             'channel_price_lists.takeaway' => ['nullable', 'integer', 'min:1'],
@@ -42,6 +43,15 @@ class UpdateBranchPosSettingRequest extends FormRequest
             'discount_policy.max_cashier_discount_percent' => ['nullable', 'numeric', 'min:0', 'max:100'],
             'discount_policy.max_cashier_discount_amount' => ['nullable', 'numeric', 'min:0', 'max:999999999999'],
             'discount_policy.require_reason_for_manual_discount' => ['nullable', 'boolean'],
+            'customer_display' => ['nullable', 'array'],
+            'customer_display.welcome_message' => ['nullable', 'string', 'max:120'],
+            'customer_display.thank_you_message' => ['nullable', 'string', 'max:120'],
+            'customer_display.completed_display_seconds' => ['nullable', 'integer', 'min:3', 'max:30'],
+            'customer_display.qris_payload' => ['nullable', 'string', 'max:1000'],
+            'customer_display.qris_image_url' => ['nullable', 'string', 'max:500'],
+            'customer_display.idle_banners' => ['nullable', 'array', 'max:10'],
+            'customer_display.idle_banners.*' => ['string', 'max:500'],
+            'customer_display.banner_interval_seconds' => ['nullable', 'integer', 'min:3', 'max:30'],
             'extra_config' => ['nullable', 'array'],
         ];
     }

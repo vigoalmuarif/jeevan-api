@@ -49,6 +49,14 @@ class PosDeviceResource extends JsonResource
             ] : null),
             'revoke_reason' => $this->revoke_reason,
             'notes' => $this->notes,
+            'customer_display' => $this->whenLoaded('activeCustomerDisplay', fn () => $this->activeCustomerDisplay ? [
+                'id' => (int) $this->activeCustomerDisplay->id,
+                'name' => (string) $this->activeCustomerDisplay->name,
+                'status' => $this->activeCustomerDisplay->status->value,
+                'paired_at' => $this->activeCustomerDisplay->paired_at?->toIso8601String(),
+                'last_seen_at' => $this->activeCustomerDisplay->last_seen_at?->toIso8601String(),
+                'device_meta' => $this->activeCustomerDisplay->device_meta,
+            ] : null),
             'events' => $this->whenLoaded('events', fn () => $this->events->map(fn (PosDeviceEvent $ev) => [
                 'id' => (int) $ev->id,
                 'event_type' => (string) $ev->event_type,

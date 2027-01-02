@@ -7,6 +7,7 @@ namespace Modules\Inventory\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Http\Response;
 use Modules\Core\Abstracts\BaseController;
 use Modules\Inventory\Http\Requests\AddStockOpnameItemsRequest;
 use Modules\Inventory\Http\Requests\CancelStockOpnameRequest;
@@ -19,14 +20,19 @@ use Modules\Inventory\Http\Requests\StockOpnameItemsRequest;
 use Modules\Inventory\Http\Requests\StoreStockOpnameRequest;
 use Modules\Inventory\Http\Requests\SubmitStockOpnameRequest;
 use Modules\Inventory\Http\Requests\UpdateStockOpnameRequest;
+use Modules\Inventory\Services\InventoryPdfService;
 use Modules\Inventory\Services\StockOpnameService;
 use Modules\Inventory\Transformers\StockOpnameListResource;
 use Modules\Inventory\Transformers\StockOpnameResource;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class StockOpnameController extends BaseController
 {
-    public function __construct(protected StockOpnameService $stockOpnameService) {}
+    public function __construct(
+        protected StockOpnameService $stockOpnameService,
+        protected InventoryPdfService $pdfService,
+    ) {}
 
     public function index(StockOpnameIndexRequest $request): AnonymousResourceCollection
     {
@@ -191,8 +197,12 @@ class StockOpnameController extends BaseController
         );
     }
 
-    public function exportWorksheet(int $stockOpname): StreamedResponse
+    public function exportWorksheet(Request $request, int $stockOpname): StreamedResponse|BinaryFileResponse
     {
+        if (strtolower((string) $request->query('format', 'csv')) === 'xlsx') {
+            return $this->stockOpnameService->downloadExportWorksheetExcel($stockOpname);
+        }
+
         return $this->stockOpnameService->streamExportWorksheetCsv($stockOpname);
     }
 
@@ -200,12 +210,19 @@ class StockOpnameController extends BaseController
     {
         return $this->success(
             $this->stockOpnameService->importWorksheetCsv($stockOpname, $request->file('file')),
-            'Lembar kerja CSV berhasil diimpor.'
+            'Lembar kerja berhasil diimpor.'
         );
     }
 
     public function exportVariance(int $stockOpname): StreamedResponse
     {
         return $this->stockOpnameService->streamExportVarianceCsv($stockOpname);
+    }
+
+    public function pdf(Request $request, int $stockOpname): Response
+    {
+        [$pdf, $filename] = $this->pdfService->stockOpname($stockOpname);
+
+        return $this->pdfService->toResponse($pdf, $filename, $request->boolean('download'));
     }
 }

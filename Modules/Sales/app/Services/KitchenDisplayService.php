@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace Modules\Sales\Services;
 
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Merchant\Services\ModuleEntitlementService;
 use Modules\Sales\Models\KitchenStation;
 use Modules\Sales\Models\KitchenTicket;
@@ -183,28 +183,50 @@ class KitchenDisplayService
      *
      * @return array<int, array<string, mixed>>
      */
-    public function dispatchForTransaction(SalesTransaction $transaction, bool $incremental = true, bool $bypassEntitlementCheck = false): array
-    {
+    public function dispatchForTransaction(
+        SalesTransaction $transaction,
+        bool $incremental = true,
+        bool $bypassEntitlementCheck = false,
+        bool $returnFormatted = true,
+    ): array {
         $merchantId = (int) $transaction->merchant_id;
 
-        if (! Schema::hasTable('kitchen_tickets') || ! Schema::hasTable('kitchen_ticket_items')) {
+        if (! SchemaCache::hasTable('kitchen_tickets') || ! SchemaCache::hasTable('kitchen_ticket_items')) {
             return [];
         }
 
-        if (! $bypassEntitlementCheck && Schema::hasTable('modules') && Schema::hasTable('merchant_modules')) {
+        if (! $bypassEntitlementCheck && SchemaCache::hasTable('modules') && SchemaCache::hasTable('merchant_modules')) {
             if (! $this->entitlementService->isEntitled($merchantId, 'kitchen_display')) {
                 return [];
             }
         }
 
+        // Hormati toggle nonaktif KDS per cabang (branch_pos_settings.extra_config.enable_kitchen_display)
+        if ($transaction->branch_id && SchemaCache::hasTable('branch_pos_settings')) {
+            $branchSetting = DB::table('branch_pos_settings')
+                ->where('merchant_id', $merchantId)
+                ->where('branch_id', (int) $transaction->branch_id)
+                ->first(['extra_config']);
+
+            if ($branchSetting && $branchSetting->extra_config !== null) {
+                $extra = is_string($branchSetting->extra_config)
+                    ? json_decode($branchSetting->extra_config, true)
+                    : $branchSetting->extra_config;
+
+                if (is_array($extra) && array_key_exists('enable_kitchen_display', $extra) && $extra['enable_kitchen_display'] === false) {
+                    return [];
+                }
+            }
+        }
+
         $relations = ['customer:id,name', 'items'];
-        if (Schema::hasTable('sales_transaction_item_modifiers')) {
+        if (SchemaCache::hasTable('sales_transaction_item_modifiers')) {
             $relations[] = 'items.modifiers';
         }
-        if (Schema::hasTable('sales_transaction_item_components')) {
+        if (SchemaCache::hasTable('sales_transaction_item_components')) {
             $relations[] = 'items.components';
         }
-        if (Schema::hasTable('dining_tables')) {
+        if (SchemaCache::hasTable('dining_tables')) {
             $relations[] = 'diningTable:id,code,name';
         }
         $transaction->loadMissing($relations);
@@ -230,10 +252,40 @@ class KitchenDisplayService
             }
         }
 
+        // Batch-load flag send_to_kitchen untuk komponen paket/combo (ZERO N+1 queries)
+        $componentProductSendMap = [];
+        if (SchemaCache::hasColumn('products', 'send_to_kitchen')) {
+            $compProductIds = [];
+            foreach ($transaction->items as $item) {
+                if ((bool) ($item->send_to_kitchen ?? true) === false) {
+                    continue;
+                }
+                if ($item->relationLoaded('components')) {
+                    foreach ($item->components as $comp) {
+                        $compProductIds[] = (int) $comp->product_id;
+                    }
+                }
+            }
+            $compProductIds = array_values(array_unique(array_filter($compProductIds, fn (int $id) => $id > 0)));
+            if (! empty($compProductIds)) {
+                $componentProductSendMap = DB::table('products')
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('id', $compProductIds)
+                    ->pluck('send_to_kitchen', 'id')
+                    ->map(fn ($v) => (bool) $v)
+                    ->all();
+            }
+        }
+
         // Hitung delta item yang perlu dikirim ke dapur (pecah komponen paket/combo ke stasiun masing-masing)
         $deltaItems = [];
         foreach ($transaction->items as $item) {
             /** @var SalesTransactionItem $item */
+            // Lewati produk/item yang ditandai tidak dikirim ke dapur/KDS (mis. rokok, minuman kemasan, override cart)
+            if ((bool) ($item->send_to_kitchen ?? true) === false) {
+                continue;
+            }
+
             $mods = $item->relationLoaded('modifiers')
                 ? $item->modifiers->map(fn ($m) => [
                     'name' => (string) $m->modifier_option_name,
@@ -251,6 +303,9 @@ class KitchenDisplayService
 
             if ($components->isNotEmpty()) {
                 foreach ($components as $comp) {
+                    if (array_key_exists((int) $comp->product_id, $componentProductSendMap) && $componentProductSendMap[(int) $comp->product_id] === false) {
+                        continue;
+                    }
                     $compItemName = "{$comp->product_name} ({$item->product_name})";
                     $fp = $this->itemFingerprint((int) $comp->product_id, $comp->variant_name, $mods, $item->notes, $compItemName);
                     $alreadySent = (float) ($sentQtyByKey[$fp] ?? 0.0);
@@ -321,7 +376,7 @@ class KitchenDisplayService
         $defaultStationId = $stations->first()?->id ? (int) $stations->first()->id : null;
         $stationByCategory = [];
 
-        if ($stations->isNotEmpty() && Schema::hasTable('kitchen_station_categories')) {
+        if ($stations->isNotEmpty() && SchemaCache::hasTable('kitchen_station_categories')) {
             $stationIds = $stations->pluck('id')->all();
             $links = DB::table('kitchen_station_categories')
                 ->where('merchant_id', $merchantId)
@@ -335,7 +390,7 @@ class KitchenDisplayService
 
         $productIds = array_values(array_unique(array_column($deltaItems, 'product_id')));
         $categoriesByProduct = [];
-        if (! empty($stationByCategory) && ! empty($productIds) && Schema::hasTable('product_categories')) {
+        if (! empty($stationByCategory) && ! empty($productIds) && SchemaCache::hasTable('product_categories')) {
             $prodCats = DB::table('product_categories')
                 ->whereIn('product_id', $productIds)
                 ->orderByDesc('is_primary')
@@ -365,35 +420,38 @@ class KitchenDisplayService
 
         $createdTickets = [];
         $now = now();
-        $hasCourseCol = Schema::hasColumn('kitchen_tickets', 'course_number');
-        $hasBatchCol = Schema::hasColumn('kitchen_tickets', 'batch_number');
+        $hasCourseCol = SchemaCache::hasColumn('kitchen_tickets', 'course_number');
+        $hasBatchCol = SchemaCache::hasColumn('kitchen_tickets', 'batch_number');
+        $hasSalesChannelCol = SchemaCache::hasColumn('kitchen_tickets', 'sales_channel');
 
-        DB::transaction(function () use ($merchantId, $branchId, $transaction, $groupedByBucket, $now, $hasCourseCol, $hasBatchCol, &$createdTickets) {
+        DB::transaction(function () use ($merchantId, $branchId, $transaction, $groupedByBucket, $now, $hasCourseCol, $hasBatchCol, $hasSalesChannelCol, $incremental, $returnFormatted, &$createdTickets) {
             foreach ($groupedByBucket as $bucket) {
                 $stationId = $bucket['station_id'];
                 $courseNumber = (int) $bucket['course_number'];
                 $items = $bucket['items'];
 
-                // Smart Pending-Merge: jika tiket pada transaksi + station + course yang sama masih 'pending'
-                // (belum disentuh/dimasak dapur), gabungkan item delta langsung ke tiket tersebut.
-                $pendingQuery = KitchenTicket::query()
-                    ->where('merchant_id', $merchantId)
-                    ->where('sales_transaction_id', $transaction->id)
-                    ->where('status', 'pending')
-                    ->when(
-                        $stationId === null,
-                        fn ($q) => $q->whereNull('kitchen_station_id'),
-                        fn ($q) => $q->where('kitchen_station_id', $stationId),
-                    );
+                // Smart Pending-Merge hanya relevan pada mode incremental (Open Bill / tambahan pesanan).
+                $pendingTicket = null;
+                if ($incremental) {
+                    $pendingQuery = KitchenTicket::query()
+                        ->where('merchant_id', $merchantId)
+                        ->where('sales_transaction_id', $transaction->id)
+                        ->where('status', 'pending')
+                        ->when(
+                            $stationId === null,
+                            fn ($q) => $q->whereNull('kitchen_station_id'),
+                            fn ($q) => $q->where('kitchen_station_id', $stationId),
+                        );
 
-                if ($hasCourseCol) {
-                    $pendingQuery->where('course_number', $courseNumber);
+                    if ($hasCourseCol) {
+                        $pendingQuery->where('course_number', $courseNumber);
+                    }
+
+                    $pendingTicket = $pendingQuery
+                        ->lockForUpdate()
+                        ->orderByDesc('id')
+                        ->first();
                 }
-
-                $pendingTicket = $pendingQuery
-                    ->lockForUpdate()
-                    ->orderByDesc('id')
-                    ->first();
 
                 if ($pendingTicket !== null) {
                     $existingItems = KitchenTicketItem::query()
@@ -448,28 +506,33 @@ class KitchenDisplayService
                         'updated_at' => $now,
                     ]);
 
-                    $createdTickets[] = $this->formatTicket($pendingTicket->fresh()->load(['station:id,code,name', 'items']));
+                    if ($returnFormatted) {
+                        $createdTickets[] = $this->formatTicket($pendingTicket->fresh()->load(['station:id,code,name', 'items']));
+                    }
 
                     continue;
                 }
 
                 // Jika belum ada tiket pending (pesanan awal atau tiket sebelumnya sudah preparing/ready/served),
                 // buat card baru dengan batch_number berurutan agar dapur langsung mengenali '+ Tambahan #N'.
-                $priorCountQuery = KitchenTicket::query()
-                    ->where('merchant_id', $merchantId)
-                    ->where('sales_transaction_id', $transaction->id)
-                    ->where('status', '<>', 'voided')
-                    ->when(
-                        $stationId === null,
-                        fn ($q) => $q->whereNull('kitchen_station_id'),
-                        fn ($q) => $q->where('kitchen_station_id', $stationId),
-                    );
+                $batchNumber = 1;
+                if ($incremental) {
+                    $priorCountQuery = KitchenTicket::query()
+                        ->where('merchant_id', $merchantId)
+                        ->where('sales_transaction_id', $transaction->id)
+                        ->where('status', '<>', 'voided')
+                        ->when(
+                            $stationId === null,
+                            fn ($q) => $q->whereNull('kitchen_station_id'),
+                            fn ($q) => $q->where('kitchen_station_id', $stationId),
+                        );
 
-                if ($hasCourseCol) {
-                    $priorCountQuery->where('course_number', $courseNumber);
+                    if ($hasCourseCol) {
+                        $priorCountQuery->where('course_number', $courseNumber);
+                    }
+
+                    $batchNumber = $priorCountQuery->count() + 1;
                 }
-
-                $batchNumber = $priorCountQuery->count() + 1;
                 $ticketNumber = $this->nextTicketNumber($branchId);
 
                 $ticketData = [
@@ -496,7 +559,7 @@ class KitchenDisplayService
                     $ticketData['batch_number'] = $batchNumber;
                 }
 
-                if (Schema::hasColumn('kitchen_tickets', 'sales_channel')) {
+                if ($hasSalesChannelCol) {
                     $ticketData['sales_channel'] = $transaction->sales_channel ?? null;
                     $ticketData['channel_order_ref'] = $transaction->channel_order_ref ?? null;
                 }
@@ -521,7 +584,9 @@ class KitchenDisplayService
 
                 KitchenTicketItem::query()->insert($itemRows);
 
-                $createdTickets[] = $this->formatTicket($ticket->load(['station:id,code,name', 'items']));
+                if ($returnFormatted) {
+                    $createdTickets[] = $this->formatTicket($ticket->load(['station:id,code,name', 'items']));
+                }
             }
         });
 
@@ -832,7 +897,7 @@ class KitchenDisplayService
 
     public function voidTicketsForTransaction(int $transactionId): void
     {
-        if (! Schema::hasTable('kitchen_tickets')) {
+        if (! SchemaCache::hasTable('kitchen_tickets')) {
             return;
         }
 
@@ -882,17 +947,17 @@ class KitchenDisplayService
      */
     public function syncRemovalsWithDetails(SalesTransaction $transaction): array
     {
-        if (! Schema::hasTable('kitchen_tickets') || ! Schema::hasTable('kitchen_ticket_items')) {
+        if (! SchemaCache::hasTable('kitchen_tickets') || ! SchemaCache::hasTable('kitchen_ticket_items')) {
             return [];
         }
 
         $merchantId = (int) $transaction->merchant_id;
 
         $relations = ['items'];
-        if (Schema::hasTable('sales_transaction_item_modifiers')) {
+        if (SchemaCache::hasTable('sales_transaction_item_modifiers')) {
             $relations[] = 'items.modifiers';
         }
-        if (Schema::hasTable('sales_transaction_item_components')) {
+        if (SchemaCache::hasTable('sales_transaction_item_components')) {
             $relations[] = 'items.components';
         }
         $transaction->loadMissing($relations);
@@ -1044,7 +1109,7 @@ class KitchenDisplayService
      */
     public function attachSentKitchenQuantities(SalesTransaction $transaction): void
     {
-        if (! Schema::hasTable('kitchen_tickets') || ! Schema::hasTable('kitchen_ticket_items')) {
+        if (! SchemaCache::hasTable('kitchen_tickets') || ! SchemaCache::hasTable('kitchen_ticket_items')) {
             return;
         }
         if (! $transaction->relationLoaded('items') || $transaction->items->isEmpty()) {
@@ -1132,7 +1197,7 @@ class KitchenDisplayService
         string $toTableName,
         ?int $transactionId = null,
     ): int {
-        if (! Schema::hasTable('kitchen_tickets')) {
+        if (! SchemaCache::hasTable('kitchen_tickets')) {
             return 0;
         }
 
@@ -1165,7 +1230,7 @@ class KitchenDisplayService
         string $targetTableCode,
         string $targetTableName,
     ): int {
-        if (! Schema::hasTable('kitchen_tickets')) {
+        if (! SchemaCache::hasTable('kitchen_tickets')) {
             return 0;
         }
 
@@ -1189,7 +1254,7 @@ class KitchenDisplayService
      */
     public function batchTableKdsSummary(int $merchantId, int $branchId, array $tableCodes): array
     {
-        if (empty($tableCodes) || ! Schema::hasTable('kitchen_tickets')) {
+        if (empty($tableCodes) || ! SchemaCache::hasTable('kitchen_tickets')) {
             return [];
         }
 
@@ -1253,36 +1318,7 @@ class KitchenDisplayService
 
     private function nextTicketNumber(int $branchId): string
     {
-        $merchantId = MerchantContext::id();
-        $period = now()->format('Ymd');
-        $docType = 'KOT-B'.$branchId;
-        $now = now();
-
-        DB::table('sales_document_sequences')->insertOrIgnore([
-            'merchant_id' => $merchantId,
-            'doc_type' => $docType,
-            'period' => $period,
-            'last_number' => 0,
-            'created_at' => $now,
-            'updated_at' => $now,
-        ]);
-
-        $seqRow = DB::table('sales_document_sequences')
-            ->where('merchant_id', $merchantId)
-            ->where('doc_type', $docType)
-            ->where('period', $period)
-            ->lockForUpdate()
-            ->first();
-
-        $next = (int) ($seqRow?->last_number ?? 0) + 1;
-
-        DB::table('sales_document_sequences')
-            ->where('merchant_id', $merchantId)
-            ->where('doc_type', $docType)
-            ->where('period', $period)
-            ->update(['last_number' => $next, 'updated_at' => $now]);
-
-        return 'KOT-'.str_pad((string) $next, 3, '0', STR_PAD_LEFT);
+        return $this->numberService->nextKitchenTicketNumber($branchId);
     }
 
     /**

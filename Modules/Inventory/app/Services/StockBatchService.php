@@ -1832,8 +1832,8 @@ class StockBatchService
     private function expiryThresholds(): array
     {
         $metadata = MerchantContext::get()?->metadata ?? [];
-        $critical = max(1, (int) data_get($metadata, 'inventory.expiry_critical_days', 30));
-        $warning = max($critical, (int) data_get($metadata, 'inventory.expiry_warning_days', 90));
+        $critical = max(1, (int) data_get($metadata, 'inventory.expiry_critical_days', 7));
+        $warning = max($critical, (int) data_get($metadata, 'inventory.expiry_warning_days', 30));
 
         return [$critical, $warning];
     }

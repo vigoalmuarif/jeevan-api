@@ -15,6 +15,7 @@ use Modules\Purchase\Exceptions\PurchaseCalculationException;
 use Modules\Purchase\Exceptions\PurchaseRuleException;
 use Modules\Sales\Http\Middleware\EnsurePosPinUnlocked;
 use Modules\Sales\Http\Middleware\EnsureRegisteredPosDevice;
+use Modules\Sales\Services\PosCustomerDisplayService;
 use Modules\Sales\Services\PosDeviceResolver;
 use Spatie\Permission\Middleware\PermissionMiddleware;
 use Spatie\Permission\Middleware\RoleMiddleware;
@@ -31,7 +32,10 @@ return Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware): void {
         $middleware->statefulApi();
-        $middleware->encryptCookies(except: [PosDeviceResolver::COOKIE_NAME]);
+        $middleware->encryptCookies(except: [
+            PosDeviceResolver::COOKIE_NAME,
+            PosCustomerDisplayService::COOKIE_NAME,
+        ]);
         $middleware->appendToGroup('api', EnsureSingleActiveSession::class);
 
         $middleware->priority([

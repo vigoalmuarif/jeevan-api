@@ -6,8 +6,8 @@ namespace Modules\Sales\Http\Middleware;
 
 use Closure;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Schema;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Sales\Models\PosDevice;
 use Modules\Sales\Services\PosDeviceResolver;
 use Modules\Sales\Support\PosDeviceContext;
@@ -22,7 +22,7 @@ class EnsureRegisteredPosDevice
 
     public function handle(Request $request, Closure $next, string $mode = 'strict'): Response
     {
-        if (! (bool) config('sales.pos_device.enforce', true) || ! Schema::hasTable('pos_devices')) {
+        if (! (bool) config('sales.pos_device.enforce', true) || ! SchemaCache::hasTable('pos_devices')) {
             return $next($request);
         }
 

@@ -16,6 +16,7 @@ use LogicException;
 use Modules\Core\Enums\CashTransactionType;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Core\Models\CashBankAccount;
+use Modules\Core\Models\CashCategory;
 use Modules\Core\Models\CashTransaction;
 
 class CashLedgerService
@@ -41,6 +42,7 @@ class CashLedgerService
         ?Carbon $transactedAt = null,
         ?int $createdBy = null,
         ?CashBankAccount $lockedAccount = null,
+        ?int $cashCategoryId = null,
     ): CashTransaction {
         if (DB::transactionLevel() <= 0) {
             throw new LogicException('CashLedgerService::recordMutation() must be called inside a database transaction.');
@@ -89,7 +91,7 @@ class CashLedgerService
 
         $tx = new CashTransaction;
         $tx->merchant_id = $merchantId;
-        $tx->fill([
+        $txPayload = [
             'branch_id' => $branchId ?? ($account->branch_id ? (int) $account->branch_id : null),
             'cash_bank_account_id' => (int) $account->id,
             'transaction_number' => $txNumber,
@@ -108,7 +110,11 @@ class CashLedgerService
             'description' => $description !== null && trim($description) !== '' ? trim($description) : null,
             'status' => 'posted',
             'created_by' => $createdBy ?? Auth::guard('merchant')->id(),
-        ]);
+        ];
+        if (Schema::hasColumn('cash_transactions', 'cash_category_id')) {
+            $txPayload['cash_category_id'] = $cashCategoryId;
+        }
+        $tx->fill($txPayload);
         $tx->save();
 
         return $tx;
@@ -137,21 +143,58 @@ class CashLedgerService
             ? $this->parseDateTime((string) $data['transacted_at'], $timezone)
             : now();
 
-        return DB::transaction(function () use ($data, $direction, $type, $transactedAt) {
+        $cashCategoryId = null;
+        $categoryName = isset($data['category']) ? (string) $data['category'] : null;
+
+        if (! empty($data['cash_category_id']) && Schema::hasTable('cash_categories')) {
+            $cat = CashCategory::query()
+                ->where('merchant_id', $merchantId)
+                ->where('id', (int) $data['cash_category_id'])
+                ->first();
+
+            if (! $cat) {
+                throw ValidationException::withMessages([
+                    'cash_category_id' => 'Kategori kas/biaya tidak ditemukan.',
+                ]);
+            }
+
+            if (! $cat->is_active) {
+                throw ValidationException::withMessages([
+                    'cash_category_id' => "Kategori '{$cat->name}' sedang tidak aktif.",
+                ]);
+            }
+
+            if ($cat->direction !== $direction) {
+                throw ValidationException::withMessages([
+                    'cash_category_id' => "Kategori '{$cat->name}' tidak sesuai dengan arah transaksi ({$direction}).",
+                ]);
+            }
+
+            $cashCategoryId = (int) $cat->id;
+            $categoryName = (string) $cat->name;
+        }
+
+        return DB::transaction(function () use ($data, $direction, $type, $transactedAt, $cashCategoryId, $categoryName) {
             $tx = $this->recordMutation(
                 accountId: (int) $data['cash_bank_account_id'],
                 direction: $direction,
                 type: $type,
                 amount: (float) $data['amount'],
                 branchId: ! empty($data['branch_id']) ? (int) $data['branch_id'] : null,
-                category: isset($data['category']) ? (string) $data['category'] : null,
+                category: $categoryName,
                 description: isset($data['description']) ? (string) $data['description'] : null,
                 referenceType: 'manual',
                 referenceNumber: isset($data['reference_number']) && trim((string) $data['reference_number']) !== '' ? trim((string) $data['reference_number']) : null,
                 transactedAt: $transactedAt,
+                cashCategoryId: $cashCategoryId,
             );
 
-            return $tx->load(['account:id,code,name,account_type', 'branch:id,name', 'creator:id,name']);
+            $relations = ['account:id,code,name,account_type', 'branch:id,name', 'creator:id,name'];
+            if (Schema::hasTable('cash_categories')) {
+                $relations[] = 'cashCategory:id,code,name,classification,external_account_code';
+            }
+
+            return $tx->load($relations);
         });
     }
 
@@ -375,15 +418,20 @@ class CashLedgerService
 
         $timezone = $this->resolveMerchantTimezone($merchantId);
 
+        $relations = [
+            'account:id,code,name,account_type',
+            'counterpartyAccount:id,code,name',
+            'branch:id,name',
+            'creator:id,name',
+            'voider:id,name',
+        ];
+        if (Schema::hasTable('cash_categories') && Schema::hasColumn('cash_transactions', 'cash_category_id')) {
+            $relations[] = 'cashCategory:id,code,name,classification,external_account_code';
+        }
+
         $query = CashTransaction::query()
             ->where('merchant_id', $merchantId)
-            ->with([
-                'account:id,code,name,account_type',
-                'counterpartyAccount:id,code,name',
-                'branch:id,name',
-                'creator:id,name',
-                'voider:id,name',
-            ]);
+            ->with($relations);
 
         $this->applyFilters($query, $params, $timezone);
 
@@ -602,6 +650,7 @@ class CashLedgerService
 
         $accountId = $filter['cash_bank_account_id'] ?? $params['cash_bank_account_id'] ?? null;
         $branchId = $filter['branch_id'] ?? $params['branch_id'] ?? null;
+        $cashCategoryId = $filter['cash_category_id'] ?? $params['cash_category_id'] ?? null;
         $direction = trim((string) ($filter['direction'] ?? $params['direction'] ?? ''));
         $type = trim((string) ($filter['transaction_type'] ?? $params['transaction_type'] ?? ''));
         $status = trim((string) ($filter['status'] ?? $params['status'] ?? ''));
@@ -615,6 +664,10 @@ class CashLedgerService
 
         if ($branchId !== null && $branchId !== '') {
             $query->where('branch_id', (int) $branchId);
+        }
+
+        if ($cashCategoryId !== null && $cashCategoryId !== '' && Schema::hasColumn('cash_transactions', 'cash_category_id')) {
+            $query->where('cash_category_id', (int) $cashCategoryId);
         }
 
         if ($direction !== '' && in_array($direction, ['in', 'out'], true)) {
@@ -650,8 +703,12 @@ class CashLedgerService
 
     private function generateTransactionNumber(int $merchantId, Carbon $utcTime, string $timezone): string
     {
-        $datePart = $utcTime->copy()->setTimezone($timezone)->format('Ymd');
-        $prefix = "CSH-{$datePart}-";
+        $localTime = $utcTime->copy()->setTimezone($timezone);
+        $custom = app(DocumentNumberSeriesService::class)->resolveRuntimeConfig($merchantId, 'cash_transaction', $localTime);
+
+        $prefix = $custom ? $custom['rendered_prefix'] : "CSH-{$localTime->format('Ymd')}-";
+        $padding = $custom ? $custom['padding_length'] : 4;
+        $minStart = $custom ? $custom['next_number'] : 1;
 
         $last = CashTransaction::query()
             ->where('merchant_id', $merchantId)
@@ -659,18 +716,22 @@ class CashLedgerService
             ->orderByDesc('transaction_number')
             ->value('transaction_number');
 
-        $seq = 1;
+        $seq = $minStart;
         if (is_string($last) && str_starts_with($last, $prefix)) {
-            $seq = ((int) substr($last, strlen($prefix))) + 1;
+            $seq = max($minStart, ((int) substr($last, strlen($prefix))) + 1);
         }
 
-        return $prefix.str_pad((string) $seq, 4, '0', STR_PAD_LEFT);
+        return $prefix.str_pad((string) $seq, $padding, '0', STR_PAD_LEFT);
     }
 
     private function generateTransferGroupCode(int $merchantId, Carbon $utcTime, string $timezone): string
     {
-        $datePart = $utcTime->copy()->setTimezone($timezone)->format('Ymd');
-        $prefix = "TRF-{$datePart}-";
+        $localTime = $utcTime->copy()->setTimezone($timezone);
+        $custom = app(DocumentNumberSeriesService::class)->resolveRuntimeConfig($merchantId, 'cash_transfer', $localTime);
+
+        $prefix = $custom ? $custom['rendered_prefix'] : "TRF-{$localTime->format('Ymd')}-";
+        $padding = $custom ? $custom['padding_length'] : 4;
+        $minStart = $custom ? $custom['next_number'] : 1;
 
         $last = CashTransaction::query()
             ->where('merchant_id', $merchantId)
@@ -678,12 +739,12 @@ class CashLedgerService
             ->orderByDesc('transfer_group_code')
             ->value('transfer_group_code');
 
-        $seq = 1;
+        $seq = $minStart;
         if (is_string($last) && str_starts_with($last, $prefix)) {
-            $seq = ((int) substr($last, strlen($prefix))) + 1;
+            $seq = max($minStart, ((int) substr($last, strlen($prefix))) + 1);
         }
 
-        return $prefix.str_pad((string) $seq, 4, '0', STR_PAD_LEFT);
+        return $prefix.str_pad((string) $seq, $padding, '0', STR_PAD_LEFT);
     }
 
     private function parseDateTime(string $raw, string $timezone): Carbon

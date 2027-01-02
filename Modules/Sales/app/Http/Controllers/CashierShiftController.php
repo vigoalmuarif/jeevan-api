@@ -45,6 +45,7 @@ class CashierShiftController extends Controller
             return response()->json([
                 'data' => null,
                 'summary' => null,
+                'last_closed_shift' => $this->shiftService->latestClosedForBranch($branchId),
             ]);
         }
 
@@ -61,7 +62,7 @@ class CashierShiftController extends Controller
         return response()->json([
             'message' => 'Shift kasir berhasil dibuka.',
             'data' => new CashierShiftResource($shift),
-            'summary' => $this->shiftService->computeSummary($shift),
+            'summary' => $this->shiftService->emptySummary($shift),
         ], 201);
     }
 

@@ -22,6 +22,7 @@ class StoreCashTransactionRequest extends FormRequest
             'cash_bank_account_id' => ['required', 'integer'],
             'branch_id' => ['nullable', 'integer'],
             'transaction_type' => ['required', 'string', 'in:cash_in,cash_out,sales_settlement'],
+            'cash_category_id' => ['nullable', 'integer'],
             'category' => ['nullable', 'string', 'max:80'],
             'amount' => ['required', 'numeric', 'gt:0'],
             'transacted_at' => ['nullable', 'date'],

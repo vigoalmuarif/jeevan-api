@@ -8,9 +8,9 @@ use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Sales\Enums\CashierShiftStatus;
 use Modules\Sales\Enums\CashMovementType;
 use Modules\Sales\Enums\SalesOrderType;
@@ -108,6 +108,45 @@ class CashierShiftService
         }
 
         return $query->orderByDesc('opened_at')->first();
+    }
+
+    /**
+     * Ambil referensi shift terakhir yang sudah ditutup pada cabang terkait (untuk membantu serah-terima modal awal).
+     *
+     * @return array{id:int,shift_number:string,branch_id:int,actual_cash:?float,expected_cash:?float,closed_at:?string,cashier_name:?string}|null
+     */
+    public function latestClosedForBranch(?int $branchId = null): ?array
+    {
+        $merchantId = MerchantContext::id();
+        abort_unless($merchantId, 403, 'Merchant context is required.');
+
+        $query = CashierShift::query()
+            ->where('merchant_id', $merchantId)
+            ->where('status', CashierShiftStatus::Closed->value)
+            ->with('user:id,name');
+
+        if ($branchId !== null) {
+            $query->where('branch_id', $branchId);
+        }
+
+        $last = $query
+            ->orderByDesc('closed_at')
+            ->orderByDesc('id')
+            ->first(['id', 'branch_id', 'user_id', 'shift_number', 'actual_cash', 'expected_cash', 'closed_at']);
+
+        if (! $last) {
+            return null;
+        }
+
+        return [
+            'id' => (int) $last->id,
+            'shift_number' => (string) $last->shift_number,
+            'branch_id' => (int) $last->branch_id,
+            'actual_cash' => $last->actual_cash !== null ? round((float) $last->actual_cash, 2) : null,
+            'expected_cash' => $last->expected_cash !== null ? round((float) $last->expected_cash, 2) : null,
+            'closed_at' => $last->closed_at?->toIso8601String(),
+            'cashier_name' => $last->user?->name ? (string) $last->user->name : null,
+        ];
     }
 
     public function open(array $data): CashierShift
@@ -309,7 +348,7 @@ class CashierShiftService
         $completedStatus = SalesTransactionStatus::Completed->value;
         $voidedStatus = SalesTransactionStatus::Voided->value;
 
-        $hasServiceChargeCol = Schema::hasColumn('sales_transactions', 'service_charge_amount');
+        $hasServiceChargeCol = SchemaCache::hasColumn('sales_transactions', 'service_charge_amount');
         $txQuery = DB::table('sales_transactions')
             ->where('merchant_id', $merchantId)
             ->where('cashier_shift_id', $shift->id)
@@ -330,17 +369,20 @@ class CashierShiftService
 
         $txStats = $txQuery->first();
 
+        $completedCount = (int) ($txStats->tx_count ?? 0);
         $voidedCount = (int) ($txStats->voided_count ?? 0);
 
-        $paymentRows = DB::table('sales_payments')
-            ->join('sales_transactions', 'sales_transactions.id', '=', 'sales_payments.sales_transaction_id')
-            ->where('sales_payments.merchant_id', $merchantId)
-            ->where('sales_transactions.cashier_shift_id', $shift->id)
-            ->where('sales_transactions.status', $completedStatus)
-            ->whereNull('sales_transactions.deleted_at')
-            ->groupBy('sales_payments.payment_method')
-            ->selectRaw('sales_payments.payment_method, COALESCE(SUM(sales_payments.amount), 0) as total_amount, COUNT(*) as payment_count')
-            ->get();
+        $paymentRows = $completedCount > 0
+            ? DB::table('sales_payments')
+                ->join('sales_transactions', 'sales_transactions.id', '=', 'sales_payments.sales_transaction_id')
+                ->where('sales_payments.merchant_id', $merchantId)
+                ->where('sales_transactions.cashier_shift_id', $shift->id)
+                ->where('sales_transactions.status', $completedStatus)
+                ->whereNull('sales_transactions.deleted_at')
+                ->groupBy('sales_payments.payment_method')
+                ->selectRaw('sales_payments.payment_method, COALESCE(SUM(sales_payments.amount), 0) as total_amount, COUNT(*) as payment_count')
+                ->get()
+            : collect();
 
         $totalChange = round((float) ($txStats->total_change ?? 0), 2);
         $cashReceived = 0.0;
@@ -383,8 +425,8 @@ class CashierShiftService
 
         $cashRefunds = 0.0;
         $cashExchangeIn = 0.0;
-        if (Schema::hasTable('sales_returns')) {
-            if (Schema::hasColumn('sales_returns', 'settlement_amount')) {
+        if (SchemaCache::hasTable('sales_returns')) {
+            if (SchemaCache::hasColumn('sales_returns', 'settlement_amount')) {
                 $returnCashStats = DB::table('sales_returns')
                     ->where('merchant_id', $merchantId)
                     ->where('cashier_shift_id', $shift->id)
@@ -412,8 +454,8 @@ class CashierShiftService
         $expectedCash = round($openingCash + $cashSalesNet + $cashIn + $cashExchangeIn - $cashOut - $cashRefunds, 2);
 
         $channelBreakdown = [];
-        if (Schema::hasColumn('sales_transactions', 'order_type')) {
-            $hasSalesChannel = Schema::hasColumn('sales_transactions', 'sales_channel');
+        if ($completedCount > 0 && SchemaCache::hasColumn('sales_transactions', 'order_type')) {
+            $hasSalesChannel = SchemaCache::hasColumn('sales_transactions', 'sales_channel');
             $selectCols = $hasSalesChannel
                 ? ['order_type', 'sales_channel', DB::raw('COUNT(*) as tx_count'), DB::raw('COALESCE(SUM(grand_total), 0) as total_amount')]
                 : ['order_type', DB::raw('COUNT(*) as tx_count'), DB::raw('COALESCE(SUM(grand_total), 0) as total_amount')];
@@ -468,10 +510,42 @@ class CashierShiftService
         ];
     }
 
+    /**
+     * Ringkasan awal (0 transaksi) untuk shift yang baru saja dibuka tanpa query agregasi ke DB.
+     *
+     * @return array<string, mixed>
+     */
+    public function emptySummary(CashierShift $shift): array
+    {
+        $openingCash = round((float) $shift->opening_cash, 2);
+
+        return [
+            'completed_transactions' => 0,
+            'voided_transactions' => 0,
+            'gross_sales' => 0.0,
+            'total_discount' => 0.0,
+            'total_service_charge' => 0.0,
+            'total_tax' => 0.0,
+            'net_sales' => 0.0,
+            'total_cogs' => 0.0,
+            'gross_profit' => 0.0,
+            'opening_cash' => $openingCash,
+            'cash_sales_net' => 0.0,
+            'non_cash_sales' => 0.0,
+            'total_cash_in' => 0.0,
+            'total_cash_out' => 0.0,
+            'cash_refunds' => 0.0,
+            'cash_exchange_in' => 0.0,
+            'expected_cash' => $openingCash,
+            'payment_breakdown' => [],
+            'channel_breakdown' => [],
+        ];
+    }
+
     private function hasPosDeviceSchema(): bool
     {
-        return Schema::hasTable('pos_devices')
-            && Schema::hasColumn('cashier_shifts', 'pos_device_id');
+        return SchemaCache::hasTable('pos_devices')
+            && SchemaCache::hasColumn('cashier_shifts', 'pos_device_id');
     }
 
     /**

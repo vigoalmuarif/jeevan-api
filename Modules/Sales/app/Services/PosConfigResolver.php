@@ -6,9 +6,9 @@ namespace Modules\Sales\Services;
 
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Merchant\Services\ModuleEntitlementService;
 use Modules\Sales\Models\BranchPosSetting;
 use Modules\Sales\Support\PosIndustryPresets;
@@ -38,7 +38,7 @@ class PosConfigResolver
         $entitledModules = $this->resolveEntitledModules($merchantId);
 
         $setting = null;
-        if ($branchId !== null && Schema::hasTable('branch_pos_settings')) {
+        if ($branchId !== null && SchemaCache::hasTable('branch_pos_settings')) {
             $setting = BranchPosSetting::query()
                 ->where('merchant_id', $merchantId)
                 ->where('branch_id', $branchId)
@@ -68,7 +68,7 @@ class PosConfigResolver
         $entitledModules = $this->resolveEntitledModules($merchantId);
 
         $settingsByBranch = collect();
-        if (Schema::hasTable('branch_pos_settings')) {
+        if (SchemaCache::hasTable('branch_pos_settings')) {
             $settingsByBranch = BranchPosSetting::query()
                 ->where('merchant_id', $merchantId)
                 ->whereIn('branch_id', $cleanIds)
@@ -142,7 +142,7 @@ class PosConfigResolver
             $extraConfig = is_array($data['extra_config']) ? array_merge($extraConfig, $data['extra_config']) : [];
         }
 
-        foreach (['enabled_order_types', 'payment_flow', 'auto_cleaning_after_payment'] as $extraKey) {
+        foreach (['enabled_order_types', 'payment_flow', 'auto_cleaning_after_payment', 'enable_kitchen_display'] as $extraKey) {
             if (array_key_exists($extraKey, $data)) {
                 if ($data[$extraKey] === null) {
                     unset($extraConfig[$extraKey]);
@@ -238,9 +238,37 @@ class PosConfigResolver
             }
         }
 
+        if (array_key_exists('customer_display', $data)) {
+            if ($data['customer_display'] === null) {
+                unset($extraConfig['customer_display']);
+            } elseif (is_array($data['customer_display'])) {
+                $rawCfd = $data['customer_display'];
+                $extraConfig['customer_display'] = [
+                    'welcome_message' => isset($rawCfd['welcome_message']) && trim((string) $rawCfd['welcome_message']) !== ''
+                        ? trim((string) $rawCfd['welcome_message'])
+                        : null,
+                    'thank_you_message' => isset($rawCfd['thank_you_message']) && trim((string) $rawCfd['thank_you_message']) !== ''
+                        ? trim((string) $rawCfd['thank_you_message'])
+                        : null,
+                    'completed_display_seconds' => max(3, min(30, (int) ($rawCfd['completed_display_seconds'] ?? 8))),
+                    'qris_payload' => isset($rawCfd['qris_payload']) && trim((string) $rawCfd['qris_payload']) !== ''
+                        ? trim((string) $rawCfd['qris_payload'])
+                        : null,
+                    'qris_image_url' => isset($rawCfd['qris_image_url']) && trim((string) $rawCfd['qris_image_url']) !== ''
+                        ? trim((string) $rawCfd['qris_image_url'])
+                        : null,
+                    'idle_banners' => array_values(array_filter(
+                        array_map(fn ($u) => trim((string) $u), is_array($rawCfd['idle_banners'] ?? null) ? array_slice($rawCfd['idle_banners'], 0, 10) : []),
+                        fn (string $u) => $u !== '',
+                    )),
+                    'banner_interval_seconds' => max(3, min(30, (int) ($rawCfd['banner_interval_seconds'] ?? 6))),
+                ];
+            }
+        }
+
         // Batch-validate merchant ownership of all selected price lists (1 query, strict tenant isolation)
         $uniqueIds = array_values(array_unique($priceListIdsToCheck));
-        if (! empty($uniqueIds) && Schema::hasTable('price_lists')) {
+        if (! empty($uniqueIds) && SchemaCache::hasTable('price_lists')) {
             $validCount = DB::table('price_lists')
                 ->where('merchant_id', $merchantId)
                 ->whereIn('id', $uniqueIds)
@@ -288,6 +316,7 @@ class PosConfigResolver
         $enabledOrderTypes = $preset['enabled_order_types'] ?? ['retail'];
         $paymentFlow = $preset['payment_flow'] ?? PosIndustryPresets::PAYMENT_FLOW_PAY_FIRST;
         $autoCleaningAfterPayment = (bool) ($preset['auto_cleaning_after_payment'] ?? false);
+        $enableKitchenDisplay = true;
         $channelPriceLists = [
             'dine_in' => null,
             'takeaway' => null,
@@ -299,6 +328,15 @@ class PosConfigResolver
             'max_cashier_discount_percent' => null,
             'max_cashier_discount_amount' => null,
             'require_reason_for_manual_discount' => false,
+        ];
+        $customerDisplay = [
+            'welcome_message' => null,
+            'thank_you_message' => null,
+            'completed_display_seconds' => 8,
+            'qris_payload' => null,
+            'qris_image_url' => null,
+            'idle_banners' => [],
+            'banner_interval_seconds' => 6,
         ];
 
         // 1. Apply branch-level operational overrides (non-entitlement-gated preferences)
@@ -340,6 +378,9 @@ class PosConfigResolver
             }
             if (array_key_exists('auto_cleaning_after_payment', $extra) && $extra['auto_cleaning_after_payment'] !== null) {
                 $autoCleaningAfterPayment = (bool) $extra['auto_cleaning_after_payment'];
+            }
+            if (array_key_exists('enable_kitchen_display', $extra) && $extra['enable_kitchen_display'] !== null) {
+                $enableKitchenDisplay = (bool) $extra['enable_kitchen_display'];
             }
             if (! empty($extra['channel_price_lists']) && is_array($extra['channel_price_lists'])) {
                 foreach (PosIndustryPresets::allowedFnbOrderTypes() as $channel) {
@@ -384,6 +425,30 @@ class PosConfigResolver
                         : false,
                 ];
             }
+
+            if (! empty($extra['customer_display']) && is_array($extra['customer_display'])) {
+                $rawCfd = $extra['customer_display'];
+                $customerDisplay = [
+                    'welcome_message' => isset($rawCfd['welcome_message']) && trim((string) $rawCfd['welcome_message']) !== ''
+                        ? trim((string) $rawCfd['welcome_message'])
+                        : null,
+                    'thank_you_message' => isset($rawCfd['thank_you_message']) && trim((string) $rawCfd['thank_you_message']) !== ''
+                        ? trim((string) $rawCfd['thank_you_message'])
+                        : null,
+                    'completed_display_seconds' => max(3, min(30, (int) ($rawCfd['completed_display_seconds'] ?? 8))),
+                    'qris_payload' => isset($rawCfd['qris_payload']) && trim((string) $rawCfd['qris_payload']) !== ''
+                        ? trim((string) $rawCfd['qris_payload'])
+                        : null,
+                    'qris_image_url' => isset($rawCfd['qris_image_url']) && trim((string) $rawCfd['qris_image_url']) !== ''
+                        ? trim((string) $rawCfd['qris_image_url'])
+                        : null,
+                    'idle_banners' => array_values(array_filter(
+                        array_map(fn ($u) => trim((string) $u), is_array($rawCfd['idle_banners'] ?? null) ? array_slice($rawCfd['idle_banners'], 0, 10) : []),
+                        fn (string $u) => $u !== '',
+                    )),
+                    'banner_interval_seconds' => max(3, min(30, (int) ($rawCfd['banner_interval_seconds'] ?? 6))),
+                ];
+            }
         }
 
         // 2. Enforce strict server-side module entitlement gates (cannot be bypassed by preset or branch override)
@@ -391,9 +456,13 @@ class PosConfigResolver
             $capabilities[$capabilityKey] = in_array($requiredModuleCode, $entitledModules, true);
         }
 
+        $kitchenDisplayEntitled = ! empty($capabilities['kitchen_display']);
+        // Branch-level KDS toggle can only turn OFF KDS when merchant is entitled (cannot bypass entitlement).
+        $capabilities['kitchen_display'] = $kitchenDisplayEntitled && $enableKitchenDisplay;
+
         // If merchant is entitled to F&B modules (table_management or kitchen_display) even under a non-cafe industry_code,
         // automatically activate F&B order_type, modifiers, service_charge, and F&B defaults unless explicitly overridden.
-        if (! empty($capabilities['table_management']) || ! empty($capabilities['kitchen_display'])) {
+        if (! empty($capabilities['table_management']) || $kitchenDisplayEntitled) {
             $capabilities['order_type'] = true;
             $capabilities['modifiers'] = true;
             $capabilities['service_charge'] = true;
@@ -433,9 +502,12 @@ class PosConfigResolver
             'enabled_order_types' => $enabledOrderTypes,
             'payment_flow' => $paymentFlow,
             'auto_cleaning_after_payment' => $autoCleaningAfterPayment,
+            'enable_kitchen_display' => $enableKitchenDisplay,
+            'kitchen_display_entitled' => $kitchenDisplayEntitled,
             'channel_price_lists' => $channelPriceLists,
             'delivery_channels' => $deliveryChannels,
             'discount_policy' => $discountPolicy,
+            'customer_display' => $customerDisplay,
             'has_branch_override' => $setting !== null,
             'capabilities' => $capabilities,
         ];
@@ -451,7 +523,7 @@ class PosConfigResolver
             }
         }
 
-        if (Schema::hasColumn('merchants', 'industry_package_code')) {
+        if (SchemaCache::hasColumn('merchants', 'industry_package_code')) {
             $code = DB::table('merchants')
                 ->where('id', $merchantId)
                 ->value('industry_package_code');
@@ -461,7 +533,7 @@ class PosConfigResolver
             }
         }
 
-        if (Schema::hasColumn('merchants', 'industry_code')) {
+        if (SchemaCache::hasColumn('merchants', 'industry_code')) {
             $code = DB::table('merchants')
                 ->where('id', $merchantId)
                 ->value('industry_code');
@@ -472,7 +544,7 @@ class PosConfigResolver
         }
 
         // Fallback to active merchant_industry_packages pivot if column on merchants is empty
-        if (Schema::hasTable('merchant_industry_packages') && Schema::hasTable('industry_packages')) {
+        if (SchemaCache::hasTable('merchant_industry_packages') && SchemaCache::hasTable('industry_packages')) {
             $pkgCode = DB::table('merchant_industry_packages')
                 ->join('industry_packages', 'industry_packages.id', '=', 'merchant_industry_packages.industry_package_id')
                 ->where('merchant_industry_packages.merchant_id', $merchantId)
@@ -493,7 +565,7 @@ class PosConfigResolver
      */
     private function resolveEntitledModules(int $merchantId): array
     {
-        if (! Schema::hasTable('modules') || ! Schema::hasTable('merchant_modules')) {
+        if (! SchemaCache::hasTable('modules') || ! SchemaCache::hasTable('merchant_modules')) {
             return [];
         }
 

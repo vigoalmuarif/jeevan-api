@@ -18,8 +18,11 @@ use Tests\TestCase;
 class PosConfigResolverTest extends TestCase
 {
     private Merchant $cafeMerchant;
+
     private Merchant $buildingMerchant;
+
     private PosConfigResolver $resolver;
+
     private PosCatalogService $catalogService;
 
     protected function setUp(): void
@@ -281,6 +284,44 @@ class PosConfigResolverTest extends TestCase
         $this->resolver->updateBranchSetting(20, [
             'print_template' => 'invoice_a5',
         ]);
+    }
+
+    public function test_supports_branch_level_kds_toggle_without_bypassing_module_entitlement(): void
+    {
+        MerchantContext::set($this->cafeMerchant);
+
+        // Merchant 1 belum entitled ke kitchen_display -> enable_kitchen_display=true tetap tidak boleh bypass entitlement
+        $notEntitled = $this->resolver->updateBranchSetting(11, [
+            'enable_kitchen_display' => true,
+        ]);
+        $this->assertFalse($notEntitled['kitchen_display_entitled']);
+        $this->assertFalse($notEntitled['capabilities']['kitchen_display']);
+
+        // Aktifkan entitlement modul kitchen_display untuk Merchant 1
+        DB::table('merchant_modules')
+            ->where('merchant_id', 1)
+            ->where('module_id', 3)
+            ->update(['is_active' => true]);
+        Cache::flush();
+
+        // Cabang 10 (default) aktif KDS
+        $branch10 = $this->resolver->resolveForBranch(10);
+        $this->assertTrue($branch10['kitchen_display_entitled']);
+        $this->assertTrue($branch10['enable_kitchen_display']);
+        $this->assertTrue($branch10['capabilities']['kitchen_display']);
+
+        // Nonaktifkan KDS khusus di cabang 11 (Cafe Express Booth)
+        $branch11Disabled = $this->resolver->updateBranchSetting(11, [
+            'enable_kitchen_display' => false,
+        ]);
+        $this->assertTrue($branch11Disabled['kitchen_display_entitled']);
+        $this->assertFalse($branch11Disabled['enable_kitchen_display']);
+        $this->assertFalse($branch11Disabled['capabilities']['kitchen_display']);
+        // Order type F&B tetap aktif meskipun KDS cabang dimatikan
+        $this->assertTrue($branch11Disabled['capabilities']['order_type']);
+
+        // Cabang 10 tetap aktif KDS
+        $this->assertTrue($this->resolver->resolveForBranch(10)['capabilities']['kitchen_display']);
     }
 
     private function createSchema(): void

@@ -5,6 +5,7 @@ namespace Modules\Inventory\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Http\Response;
 use Modules\Core\Abstracts\BaseController;
 use Modules\Inventory\Http\Requests\ApproveStockRequestRequest;
 use Modules\Inventory\Http\Requests\CancelStockRequestRequest;
@@ -15,6 +16,7 @@ use Modules\Inventory\Http\Requests\StockRequestIndexRequest;
 use Modules\Inventory\Http\Requests\StockRequestProductOptionsRequest;
 use Modules\Inventory\Http\Requests\StoreStockRequestRequest;
 use Modules\Inventory\Http\Requests\UpdateStockRequestRequest;
+use Modules\Inventory\Services\InventoryPdfService;
 use Modules\Inventory\Services\StockRequestService;
 use Modules\Inventory\Transformers\StockRequestListResource;
 use Modules\Inventory\Transformers\StockRequestResource;
@@ -24,7 +26,8 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
 class StockRequestController extends BaseController
 {
     public function __construct(
-        protected StockRequestService $service
+        protected StockRequestService $service,
+        protected InventoryPdfService $pdfService,
     ) {}
 
     public function index(StockRequestIndexRequest $request): AnonymousResourceCollection
@@ -161,5 +164,12 @@ class StockRequestController extends BaseController
             'message' => 'Dokumen Purchase Request berhasil dibuat dari permintaan stok.',
             'data' => $pr,
         ], 201);
+    }
+
+    public function pdf(Request $request, int $stockRequest): Response
+    {
+        [$pdf, $filename] = $this->pdfService->stockRequest($stockRequest);
+
+        return $this->pdfService->toResponse($pdf, $filename, $request->boolean('download'));
     }
 }

@@ -4,9 +4,9 @@ namespace Modules\Inventory\Services;
 
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 
 /** The single write path for current stock and the immutable stock ledger. */
 class StockService
@@ -47,22 +47,31 @@ class StockService
             throw ValidationException::withMessages(['quantity' => 'Jumlah mutasi stok tidak boleh nol.']);
         }
 
-        DB::table('warehouse_stocks')->insertOrIgnore([
-            'merchant_id' => $merchantId,
-            'warehouse_id' => $warehouseId,
-            'product_variant_id' => $productVariantId,
-            'quantity' => 0,
-            'avg_cost' => 0,
-            'created_at' => now(),
-            'updated_at' => now(),
-        ]);
-
         $stock = DB::table('warehouse_stocks')
             ->where('merchant_id', $merchantId)
             ->where('warehouse_id', $warehouseId)
             ->where('product_variant_id', $productVariantId)
             ->lockForUpdate()
             ->first();
+
+        if (! $stock) {
+            DB::table('warehouse_stocks')->insertOrIgnore([
+                'merchant_id' => $merchantId,
+                'warehouse_id' => $warehouseId,
+                'product_variant_id' => $productVariantId,
+                'quantity' => 0,
+                'avg_cost' => 0,
+                'created_at' => now(),
+                'updated_at' => now(),
+            ]);
+
+            $stock = DB::table('warehouse_stocks')
+                ->where('merchant_id', $merchantId)
+                ->where('warehouse_id', $warehouseId)
+                ->where('product_variant_id', $productVariantId)
+                ->lockForUpdate()
+                ->first();
+        }
 
         if (! $stock) {
             throw new \RuntimeException('Saldo stok tidak dapat dikunci untuk diperbarui.');
@@ -150,7 +159,7 @@ class StockService
         // Pemotongan otomatis Smart FEFO untuk mutasi keluar (selain void GR, retur pembelian, expiry write-off, void adjustment, dan batch eksplisit seperti Stock Opname).
         if (! $skipAutoFefo && $quantity < 0 && ! in_array($mutationType, ['purchase_receipt_void', 'purchase_return', 'expiry_writeoff', 'stock_adjustment_void'], true)) {
             if (self::$hasStockBatchesTable === null) {
-                self::$hasStockBatchesTable = Schema::hasTable('stock_batches');
+                self::$hasStockBatchesTable = SchemaCache::hasTable('stock_batches');
             }
             if (self::$hasStockBatchesTable) {
                 app(StockBatchService::class)->deductFefo(
@@ -166,7 +175,7 @@ class StockService
         // Pemulihan batch otomatis saat void penjualan POS / void resep berdasarkan stock_mutation_batches asal.
         if ($quantity > 0 && in_array($mutationType, ['sales_void', 'recipe_void'], true) && $referenceType && $referenceId) {
             if (self::$hasStockBatchesTable === null) {
-                self::$hasStockBatchesTable = Schema::hasTable('stock_batches');
+                self::$hasStockBatchesTable = SchemaCache::hasTable('stock_batches');
             }
             if (self::$hasStockBatchesTable) {
                 $sourceTypes = $mutationType === 'recipe_void' ? ['recipe_out'] : ['sales_out', 'pos_sale'];

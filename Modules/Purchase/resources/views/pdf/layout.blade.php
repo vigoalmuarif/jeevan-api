@@ -3,9 +3,23 @@
 <head>
     <meta charset="UTF-8">
     <title>{{ $documentTitle }} - {{ $documentNumber }}</title>
+    @php
+        $accentColor = $printConfig['branding']['accent_color'] ?? '#0f172a';
+        if (! preg_match('/^#[0-9A-Fa-f]{6}$/', (string) $accentColor)) {
+            $accentColor = '#0f172a';
+        }
+        $isCompact = ($layoutVariant ?? 'classic') === 'compact';
+        $isModern = ($layoutVariant ?? 'classic') === 'modern';
+        $headerLines = $printConfig['branding']['header_lines'] ?? [];
+        $footerLines = $printConfig['branding']['footer_lines'] ?? [];
+        $isA5 = str_starts_with((string) ($paperSize ?? 'a4_portrait'), 'a5');
+        $thBg = $isModern ? '#f1f5f9' : $accentColor;
+        $thColor = $isModern ? $accentColor : '#ffffff';
+        $thBorder = $isModern ? '#cbd5e1' : $accentColor;
+    @endphp
     <style>
         @page {
-            margin: 18mm 14mm 18mm 14mm;
+            margin: {{ $isA5 ? '10mm 10mm 16mm 10mm' : '16mm 14mm 22mm 14mm' }};
         }
         * {
             box-sizing: border-box;
@@ -21,7 +35,7 @@
         .header-table {
             width: 100%;
             border-collapse: collapse;
-            border-bottom: 2px solid #0f172a;
+            border-bottom: 2px solid {{ $accentColor }};
             padding-bottom: 10px;
             margin-bottom: 14px;
         }
@@ -32,7 +46,7 @@
         .company-name {
             font-size: 15px;
             font-weight: bold;
-            color: #0f172a;
+            color: {{ $accentColor }};
             margin: 0 0 3px 0;
         }
         .company-meta {
@@ -43,7 +57,7 @@
         .doc-title {
             font-size: 15px;
             font-weight: bold;
-            color: #0f172a;
+            color: {{ $accentColor }};
             text-align: right;
             margin: 0 0 4px 0;
             letter-spacing: 0.4px;
@@ -129,13 +143,13 @@
             display: table-header-group;
         }
         table.items th {
-            background: #0f172a;
-            color: #ffffff;
+            background: {{ $thBg }};
+            color: {{ $thColor }};
             font-size: 9px;
             font-weight: bold;
             text-align: left;
             padding: 6px 6px;
-            border: 1px solid #0f172a;
+            border: 1px solid {{ $thBorder }};
         }
         table.items td {
             padding: 6px 6px;
@@ -207,13 +221,20 @@
         }
         .doc-footer {
             position: fixed;
-            bottom: -10mm;
+            bottom: {{ $isA5 ? '-11mm' : '-14mm' }};
             left: 0;
             right: 0;
-            border-top: 1px solid #e2e8f0;
-            padding-top: 4px;
+            border-top: 1px solid #cbd5e1;
+            padding-top: 5px;
             font-size: 8px;
+            line-height: 1.35;
             color: #64748b;
+        }
+        .doc-footer td {
+            vertical-align: top;
+        }
+        .page-num::after {
+            content: "Hal " counter(page);
         }
         .watermark {
             position: fixed;
@@ -236,7 +257,15 @@
     <table class="header-table">
         <tr>
             <td style="width: 58%;">
+                @if(!empty($logoDataUri))
+                    <div style="margin-bottom: 5px;">
+                        <img src="{{ $logoDataUri }}" alt="Logo" style="max-height: {{ $isA5 ? '30px' : '38px' }}; max-width: 150px;" />
+                    </div>
+                @endif
                 <div class="company-name">{{ $company['name'] }}</div>
+                @foreach($headerLines as $hLine)
+                    <div class="company-meta">{{ $hLine }}</div>
+                @endforeach
                 @if(!empty($company['address']))
                     <div class="company-meta">{{ $company['address'] }}</div>
                 @endif
@@ -256,11 +285,46 @@
 
     @yield('content')
 
+    @if(!empty($resolvedSignatures) && is_array($resolvedSignatures) && count($resolvedSignatures) > 0 && ($resolvedTemplate['source'] ?? 'system_default') !== 'system_default')
+        <table class="signatures">
+            <tr>
+                @php $sigWidth = round(100 / count($resolvedSignatures), 2); @endphp
+                @foreach($resolvedSignatures as $sig)
+                    <td style="width: {{ $sigWidth }}%;">
+                        <div class="muted">{{ $sig['label'] ?? '' }}</div>
+                        <div class="sig-space" style="text-align: center;">
+                            @if(!empty($sig['image_data_uri']))
+                                <img src="{{ $sig['image_data_uri'] }}" alt="TTD" style="max-height: {{ $isA5 ? '34px' : '46px' }}; max-width: 110px; margin-top: 2px;" />
+                            @endif
+                        </div>
+                        <div class="sig-line">
+                            {{ !empty($sig['name']) ? '( '.$sig['name'].' )' : '( ______________________ )' }}
+                        </div>
+                        @if(!empty($sig['title']))
+                            <div class="muted" style="margin-top: 2px;">{{ $sig['title'] }}</div>
+                        @endif
+                    </td>
+                @endforeach
+            </tr>
+        </table>
+    @endif
+
     <div class="doc-footer">
         <table style="width: 100%; border-collapse: collapse;">
             <tr>
-                <td>{{ $company['footer_note'] }}</td>
-                <td class="text-right">Dicetak: {{ $printedAt }} &middot; {{ $documentNumber }}</td>
+                <td style="width: 65%; padding-right: 10px;">
+                    @if(count($footerLines) > 0)
+                        @foreach($footerLines as $fLine)
+                            <div>{{ $fLine }}</div>
+                        @endforeach
+                    @else
+                        <div>{{ $company['footer_note'] }}</div>
+                    @endif
+                </td>
+                <td class="text-right" style="width: 35%; white-space: nowrap;">
+                    <div>Dicetak: {{ $printedAt }} &middot; <span class="page-num"></span></div>
+                    <div class="bold">{{ $documentNumber }}</div>
+                </td>
             </tr>
         </table>
     </div>

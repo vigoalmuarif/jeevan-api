@@ -46,7 +46,7 @@ class PosDeviceController extends BaseController
     public function index(Request $request): JsonResponse
     {
         $paginator = $this->deviceService->list(
-            $request->only(['search', 'branch_id', 'status', 'exclude_revoked', 'per_page'])
+            $request->only(['search', 'branch_id', 'status', 'exclude_revoked', 'per_page', 'sort', 'filter'])
         );
 
         $merchant = MerchantContext::getOrFail();
@@ -229,6 +229,18 @@ class PosDeviceController extends BaseController
         return $this->success(
             PosDeviceResource::make($model)->resolve($request),
             'Perangkat kasir berhasil dicabut permanen dan slot kuota telah dibebaskan.'
+        );
+    }
+
+    public function unbindCustomerDisplay(Request $request, int $device): JsonResponse
+    {
+        /** @var User $actor */
+        $actor = $request->user('merchant');
+        $model = $this->deviceService->unbindCustomerDisplay($device, $actor);
+
+        return $this->success(
+            PosDeviceResource::make($model)->resolve($request),
+            'Tablet customer pada perangkat kasir ini berhasil diputuskan.'
         );
     }
 }

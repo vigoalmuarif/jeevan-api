@@ -56,6 +56,7 @@ class StoreSalesTransactionRequest extends FormRequest
             'items.*.discount_type' => ['nullable', 'string', Rule::in($discountTypes)],
             'items.*.discount_value' => ['nullable', 'numeric', 'min:0', 'max:999999999999'],
             'items.*.notes' => ['nullable', 'string', 'max:255'],
+            'items.*.send_to_kitchen' => ['nullable', 'boolean'],
             'items.*.modifiers' => ['nullable', 'array'],
             'items.*.modifiers.*.modifier_option_id' => ['required_with:items.*.modifiers', 'integer', 'min:1'],
             'items.*.modifiers.*.quantity' => ['nullable', 'integer', 'min:1', 'max:99'],

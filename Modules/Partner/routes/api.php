@@ -2,6 +2,7 @@
 
 use Illuminate\Support\Facades\Route;
 use Modules\Partner\Http\Controllers\CustomerController;
+use Modules\Partner\Http\Controllers\PartnerImportController;
 use Modules\Partner\Http\Controllers\SupplierController;
 
 Route::middleware([
@@ -9,7 +10,6 @@ Route::middleware([
     'merchant.active',
     'auth:merchant',
 ])->group(function () {
-
 
     // Supplier
     Route::prefix('partner')->group(function () {
@@ -22,6 +22,26 @@ Route::middleware([
             '/customers',
             [CustomerController::class, 'index']
         )->middleware('role_or_permission:owner|partner.customer.view');
+
+        Route::get(
+            '/customers/import/template',
+            [PartnerImportController::class, 'customerTemplate']
+        )->middleware('role_or_permission:owner|partner.customer.create|partner.customer.update');
+
+        Route::get(
+            '/customers/import/export',
+            [PartnerImportController::class, 'customerExport']
+        )->middleware('role_or_permission:owner|partner.customer.view|partner.customer.create|partner.customer.update');
+
+        Route::post(
+            '/customers/import/preview',
+            [PartnerImportController::class, 'customerPreview']
+        )->middleware(['role_or_permission:owner|partner.customer.create', 'throttle:15,1']);
+
+        Route::post(
+            '/customers/import',
+            [PartnerImportController::class, 'customerImport']
+        )->middleware(['role_or_permission:owner|partner.customer.create', 'throttle:15,1']);
 
         Route::get(
             '/customers/{customer}/edit',
@@ -47,11 +67,31 @@ Route::middleware([
             '/suppliers',
             [SupplierController::class, 'index']
         )->middleware('role_or_permission:owner|partner.supplier.view');
-        
+
         Route::post(
             '/suppliers',
             [SupplierController::class, 'store']
         )->middleware('role_or_permission:owner|partner.supplier.create');
+
+        Route::get(
+            '/suppliers/import/template',
+            [PartnerImportController::class, 'supplierTemplate']
+        )->middleware('role_or_permission:owner|partner.supplier.create|partner.supplier.update');
+
+        Route::get(
+            '/suppliers/import/export',
+            [PartnerImportController::class, 'supplierExport']
+        )->middleware('role_or_permission:owner|partner.supplier.view|partner.supplier.create|partner.supplier.update');
+
+        Route::post(
+            '/suppliers/import/preview',
+            [PartnerImportController::class, 'supplierPreview']
+        )->middleware(['role_or_permission:owner|partner.supplier.create', 'throttle:15,1']);
+
+        Route::post(
+            '/suppliers/import',
+            [PartnerImportController::class, 'supplierImport']
+        )->middleware(['role_or_permission:owner|partner.supplier.create', 'throttle:15,1']);
 
         Route::get(
             '/suppliers/{supplier}/edit',
@@ -62,12 +102,11 @@ Route::middleware([
             '/suppliers/{supplier}/products',
             [SupplierController::class, 'products']
         )->whereNumber('supplier')->middleware('role_or_permission:owner|partner.supplier.view');
-        
+
         Route::patch(
             '/suppliers/{supplier}',
             [SupplierController::class, 'update']
         )->middleware('role_or_permission:owner|partner.supplier.update');
-
 
         Route::delete(
             '/suppliers/{supplier}',

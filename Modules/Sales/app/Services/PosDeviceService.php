@@ -31,6 +31,7 @@ class PosDeviceService
         private readonly LimitResolver $limitResolver,
         private readonly AddonService $addonService,
         private readonly PosDeviceResolver $deviceResolver,
+        private readonly PosCustomerDisplayService $customerDisplayService,
     ) {}
 
     /**
@@ -70,30 +71,41 @@ class PosDeviceService
 
         $perPage = min(max((int) ($filters['per_page'] ?? 20), 1), 100);
 
-        $query = PosDevice::query()
-            ->where('merchant_id', $merchantId)
-            ->with([
-                'branch:id,name,code',
-                'activeUser:id,name,username',
-                'activatedByUser:id,name',
-                'revokedByUser:id,name',
-            ]);
-
-        if (! empty($filters['branch_id'])) {
-            $query->where('branch_id', (int) $filters['branch_id']);
+        $with = [
+            'branch:id,name,code',
+            'activeUser:id,name,username',
+            'activatedByUser:id,name',
+            'revokedByUser:id,name',
+        ];
+        if (Schema::hasTable('pos_customer_displays')) {
+            $with[] = 'activeCustomerDisplay';
         }
 
-        if (! empty($filters['status'])) {
-            $query->where('status', (string) $filters['status']);
+        $query = PosDevice::query()
+            ->where('merchant_id', $merchantId)
+            ->with($with);
+
+        $filter = is_array($filters['filter'] ?? null) ? $filters['filter'] : [];
+        $branchId = $filter['branch_id'] ?? $filters['branch_id'] ?? null;
+        $status = $filter['status'] ?? $filters['status'] ?? null;
+        $excludeRevoked = $filter['exclude_revoked'] ?? $filters['exclude_revoked'] ?? false;
+        $rawSearch = $filter['search'] ?? $filters['search'] ?? null;
+
+        if (! empty($branchId)) {
+            $query->where('branch_id', (int) $branchId);
+        }
+
+        if (! empty($status)) {
+            $query->where('status', (string) $status);
         } else {
             // Secara default tetap tampilkan semua kecuali bila filter menyembunyikan revoked
-            if (filter_var($filters['exclude_revoked'] ?? false, FILTER_VALIDATE_BOOLEAN)) {
+            if (filter_var($excludeRevoked, FILTER_VALIDATE_BOOLEAN)) {
                 $query->where('status', '!=', PosDeviceStatus::Revoked->value);
             }
         }
 
-        if (! empty($filters['search'])) {
-            $search = mb_strtolower(trim((string) $filters['search']));
+        if (! empty($rawSearch)) {
+            $search = mb_strtolower(trim((string) $rawSearch));
             $like = "%{$search}%";
             $query->where(function ($q) use ($like) {
                 $q->whereRaw('LOWER(name) LIKE ?', [$like])
@@ -102,11 +114,21 @@ class PosDeviceService
             });
         }
 
-        return $query
-            ->orderByRaw("CASE status WHEN 'active' THEN 1 WHEN 'pending' THEN 2 WHEN 'suspended' THEN 3 ELSE 4 END")
-            ->orderBy('code')
-            ->orderBy('id')
-            ->paginate($perPage);
+        $sortParam = trim((string) ($filters['sort'] ?? ''));
+        $direction = str_starts_with($sortParam, '-') ? 'desc' : 'asc';
+        $column = ltrim($sortParam, '-');
+        $allowedSorts = ['name', 'code', 'status', 'last_seen_at', 'created_at'];
+
+        if ($column !== '' && in_array($column, $allowedSorts, true)) {
+            $query->orderBy($column, $direction)->orderBy('id');
+        } else {
+            $query
+                ->orderByRaw("CASE status WHEN 'active' THEN 1 WHEN 'pending' THEN 2 WHEN 'suspended' THEN 3 ELSE 4 END")
+                ->orderBy('code')
+                ->orderBy('id');
+        }
+
+        return $query->paginate($perPage);
     }
 
     public function findOrFail(int $deviceId): PosDevice
@@ -114,16 +136,36 @@ class PosDeviceService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
+        $with = [
+            'branch:id,name,code',
+            'activeUser:id,name,username',
+            'activatedByUser:id,name',
+            'revokedByUser:id,name',
+            'events' => fn ($q) => $q->with('user:id,name')->limit(30),
+        ];
+        if (Schema::hasTable('pos_customer_displays')) {
+            $with[] = 'activeCustomerDisplay';
+        }
+
         return PosDevice::query()
             ->where('merchant_id', $merchantId)
-            ->with([
-                'branch:id,name,code',
-                'activeUser:id,name,username',
-                'activatedByUser:id,name',
-                'revokedByUser:id,name',
-                'events' => fn ($q) => $q->with('user:id,name')->limit(30),
-            ])
+            ->with($with)
             ->findOrFail($deviceId);
+    }
+
+    public function unbindCustomerDisplay(int $deviceId, User $actor): PosDevice
+    {
+        $merchantId = MerchantContext::id();
+        abort_unless($merchantId, 403, 'Merchant context is required.');
+
+        /** @var PosDevice $device */
+        $device = PosDevice::query()
+            ->where('merchant_id', $merchantId)
+            ->findOrFail($deviceId);
+
+        $this->customerDisplayService->unbindForPosDevice($device, $actor);
+
+        return $this->findOrFail($deviceId);
     }
 
     /**
@@ -407,6 +449,8 @@ class PosDeviceService
                 'reason' => $reason,
             ]);
 
+            $this->customerDisplayService->unbindForPosDevice($device, $actor);
+
             return [
                 'device' => $device->fresh(['branch:id,name,code', 'activeUser:id,name,username']),
                 'pairing_code' => $plainCode,
@@ -504,6 +548,8 @@ class PosDeviceService
                 'reason' => $reason,
             ]);
 
+            $this->customerDisplayService->unbindForPosDevice($device, $actor);
+
             return $device->fresh(['branch:id,name,code', 'activeUser:id,name,username', 'activatedByUser:id,name']);
         });
     }
@@ -574,6 +620,8 @@ class PosDeviceService
             $this->deviceResolver->logEvent($device, (int) $actor->id, 'revoked', $request, [
                 'reason' => $device->revoke_reason,
             ]);
+
+            $this->customerDisplayService->unbindForPosDevice($device, $actor);
 
             return $device->fresh(['branch:id,name,code', 'activeUser:id,name,username', 'revokedByUser:id,name']);
         });

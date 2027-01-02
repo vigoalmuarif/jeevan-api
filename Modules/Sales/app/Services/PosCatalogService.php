@@ -6,9 +6,9 @@ namespace Modules\Sales\Services;
 
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Core\Models\PaymentMethod;
 use Modules\Product\Models\ProductVariant;
 use Modules\Product\Models\ProductVariantUnit;
@@ -57,7 +57,7 @@ class PosCatalogService
                 ->first(['id', 'name']);
         }
 
-        if ($warehouse === null && Schema::hasTable('branch_warehouses')) {
+        if ($warehouse === null && SchemaCache::hasTable('branch_warehouses')) {
             $warehouse = DB::table('branch_warehouses')
                 ->join('warehouses', 'warehouses.id', '=', 'branch_warehouses.warehouse_id')
                 ->where('branch_warehouses.merchant_id', $merchantId)
@@ -156,10 +156,10 @@ class PosCatalogService
             });
         }
 
-        $hasTaxSchema = Schema::hasTable('taxes') && Schema::hasColumn('products', 'tax_id');
-        $productSelect = $hasTaxSchema
-            ? 'product:id,name,track_stock,can_be_sold,is_taxable,tax_id,tax_rate'
-            : 'product:id,name,track_stock,can_be_sold,is_taxable,tax_rate';
+        $hasTaxSchema = SchemaCache::hasTable('taxes') && SchemaCache::hasColumn('products', 'tax_id');
+        $hasSendToKitchen = SchemaCache::hasColumn('products', 'send_to_kitchen');
+        $productCols = 'id,name,track_stock,can_be_sold,is_taxable,tax_id,tax_rate'.($hasSendToKitchen ? ',send_to_kitchen' : '');
+        $productSelect = 'product:'.$productCols;
 
         $with = [
             $productSelect,
@@ -215,7 +215,7 @@ class PosCatalogService
 
         // Batch-load Quick 86 (Sold Out today) status for all variants on this page (1 query, ZERO N+1).
         $soldOutVariantMap = [];
-        if (! empty($variantIds) && Schema::hasTable('branch_sold_out_items')) {
+        if (! empty($variantIds) && SchemaCache::hasTable('branch_sold_out_items')) {
             $today = now()->toDateString();
             $soldOutIds = DB::table('branch_sold_out_items')
                 ->where('merchant_id', $merchantId)
@@ -281,6 +281,7 @@ class PosCatalogService
                 'variant_name' => $variant->name,
                 'sku' => $variant->sku,
                 'track_stock' => (bool) ($product?->track_stock ?? true),
+                'send_to_kitchen' => (bool) ($product?->send_to_kitchen ?? true),
                 'has_recipe' => $hasRecipe,
                 'is_sold_out' => $isSoldOut,
                 'is_taxable' => (bool) ($product?->is_taxable ?? false),
@@ -643,13 +644,13 @@ class PosCatalogService
         $customers = $this->searchCustomers(['limit' => 30]);
 
         $paymentMethods = [];
-        if (Schema::hasTable('payment_methods')) {
+        if (SchemaCache::hasTable('payment_methods')) {
             $query = PaymentMethod::query()
                 ->where('merchant_id', $merchantId)
                 ->where('is_active', true)
                 ->whereIn('scope', ['sales', 'both']);
 
-            if (Schema::hasTable('cash_bank_accounts')) {
+            if (SchemaCache::hasTable('cash_bank_accounts')) {
                 $query->with('cashBankAccount:id,name,account_type');
             }
 
@@ -701,8 +702,8 @@ class PosCatalogService
             : $this->configResolver->resolveForBranch(null);
 
         $priceLists = [];
-        if (Schema::hasTable('price_lists')) {
-            $hasMarkupCol = Schema::hasColumn('price_lists', 'default_markup_percent');
+        if (SchemaCache::hasTable('price_lists')) {
+            $hasMarkupCol = SchemaCache::hasColumn('price_lists', 'default_markup_percent');
             $columns = $hasMarkupCol
                 ? ['id', 'code', 'name', 'default_markup_percent']
                 : ['id', 'code', 'name'];
@@ -743,7 +744,7 @@ class PosCatalogService
      */
     private function batchLoadProductModifiers(int $merchantId, array $productIds): array
     {
-        if (empty($productIds) || ! Schema::hasTable('product_modifier_groups')) {
+        if (empty($productIds) || ! SchemaCache::hasTable('product_modifier_groups')) {
             return [];
         }
 
@@ -830,7 +831,7 @@ class PosCatalogService
         array $productIds,
         ?int $priceListId = null,
     ): array {
-        if (empty($productIds) || ! Schema::hasTable('product_bundles') || ! Schema::hasTable('product_bundle_items')) {
+        if (empty($productIds) || ! SchemaCache::hasTable('product_bundles') || ! SchemaCache::hasTable('product_bundle_items')) {
             return [];
         }
 
@@ -854,7 +855,7 @@ class PosCatalogService
 
         $bundleIds = $bundles->pluck('id')->map(fn ($id) => (int) $id)->all();
 
-        $groupsByBundle = Schema::hasTable('product_bundle_groups')
+        $groupsByBundle = SchemaCache::hasTable('product_bundle_groups')
             ? DB::table('product_bundle_groups')
                 ->where('merchant_id', $merchantId)
                 ->whereIn('product_bundle_id', $bundleIds)
@@ -909,7 +910,7 @@ class PosCatalogService
                 ->pluck('quantity', 'product_variant_id');
 
         $compSoldOut = [];
-        if (! empty($componentVariantIds) && Schema::hasTable('branch_sold_out_items')) {
+        if (! empty($componentVariantIds) && SchemaCache::hasTable('branch_sold_out_items')) {
             $today = now()->toDateString();
             $soIds = DB::table('branch_sold_out_items')
                 ->where('merchant_id', $merchantId)
@@ -928,7 +929,7 @@ class PosCatalogService
 
         // Komponen yang punya resep aktif tidak dibatasi oleh warehouse_stocks produk jadi
         $recipeVariantMap = [];
-        if (! empty($componentVariantIds) && Schema::hasTable('product_recipes')) {
+        if (! empty($componentVariantIds) && SchemaCache::hasTable('product_recipes')) {
             $recVarIds = DB::table('product_recipes')
                 ->where('merchant_id', $merchantId)
                 ->whereIn('product_variant_id', $componentVariantIds)
@@ -1097,7 +1098,7 @@ class PosCatalogService
      */
     private function batchResolveRecipeAvailableStocks(int $merchantId, int $warehouseId, array $variantIds): array
     {
-        if (empty($variantIds) || ! Schema::hasTable('product_recipes') || ! Schema::hasTable('product_recipe_items')) {
+        if (empty($variantIds) || ! SchemaCache::hasTable('product_recipes') || ! SchemaCache::hasTable('product_recipe_items')) {
             return [];
         }
 

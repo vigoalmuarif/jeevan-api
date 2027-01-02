@@ -341,6 +341,128 @@ class AssortmentService
         }
     }
 
+    /**
+     * Terapkan alokasi cabang & grup assortment secara massal (untuk import produk)
+     * dengan hanya 1x rebuild per cabang terdampak di akhir proses.
+     *
+     * @param  array<int, array{branch_id: int, product_variant_id: int, override_type: string}>  $overrideEntries
+     * @param  array<int, array{assortment_group_id: int, product_variant_id: int}>  $assortmentEntries
+     * @param  list<int>  $replaceOverrideVariantIds  Varian yang override cabangnya diganti penuh (cabut override lama)
+     * @return int Jumlah cabang yang di-rebuild
+     */
+    public function applyBulkBranchAllocations(
+        array $overrideEntries,
+        array $assortmentEntries = [],
+        array $replaceOverrideVariantIds = [],
+    ): int {
+        $merchantId = $this->merchantId();
+        $now = now();
+        $affectedBranchIds = [];
+
+        $replaceIds = array_values(array_unique(array_filter(
+            array_map('intval', $replaceOverrideVariantIds),
+            static fn (int $id): bool => $id > 0,
+        )));
+
+        if ($replaceIds !== []) {
+            foreach (array_chunk($replaceIds, 500) as $idChunk) {
+                $oldBranchIds = DB::table('branch_product_overrides')
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('product_variant_id', $idChunk)
+                    ->pluck('branch_id')
+                    ->map(static fn ($id): int => (int) $id)
+                    ->all();
+
+                foreach ($oldBranchIds as $bId) {
+                    $affectedBranchIds[$bId] = $bId;
+                }
+
+                DB::table('branch_product_overrides')
+                    ->where('merchant_id', $merchantId)
+                    ->whereIn('product_variant_id', $idChunk)
+                    ->delete();
+            }
+        }
+
+        if ($overrideEntries !== []) {
+            $branchIds = array_values(array_unique(array_map(
+                static fn (array $entry): int => (int) $entry['branch_id'],
+                $overrideEntries,
+            )));
+            $this->assertBranches($branchIds, $merchantId);
+
+            $rowsByKey = [];
+            foreach ($overrideEntries as $entry) {
+                $branchId = (int) $entry['branch_id'];
+                $variantId = (int) $entry['product_variant_id'];
+                $rowsByKey["{$branchId}:{$variantId}"] = [
+                    'merchant_id' => $merchantId,
+                    'branch_id' => $branchId,
+                    'product_variant_id' => $variantId,
+                    'override_type' => (string) $entry['override_type'],
+                    'reason' => null,
+                    'is_active' => true,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+                $affectedBranchIds[$branchId] = $branchId;
+            }
+
+            foreach (array_chunk(array_values($rowsByKey), 500) as $chunk) {
+                DB::table('branch_product_overrides')->upsert(
+                    $chunk,
+                    ['branch_id', 'product_variant_id'],
+                    ['override_type', 'reason', 'is_active', 'updated_at'],
+                );
+            }
+        }
+
+        if ($assortmentEntries !== []) {
+            $groupIds = array_values(array_unique(array_map(
+                static fn (array $entry): int => (int) $entry['assortment_group_id'],
+                $assortmentEntries,
+            )));
+
+            $assortmentRowsByKey = [];
+            foreach ($assortmentEntries as $entry) {
+                $groupId = (int) $entry['assortment_group_id'];
+                $variantId = (int) $entry['product_variant_id'];
+                $assortmentRowsByKey["{$groupId}:{$variantId}"] = [
+                    'merchant_id' => $merchantId,
+                    'assortment_group_id' => $groupId,
+                    'product_variant_id' => $variantId,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+            }
+
+            foreach (array_chunk(array_values($assortmentRowsByKey), 500) as $chunk) {
+                DB::table('assortment_group_products')->upsert(
+                    $chunk,
+                    ['assortment_group_id', 'product_variant_id'],
+                    ['updated_at'],
+                );
+            }
+
+            $groupBranchIds = DB::table('branch_assortment_groups')
+                ->where('merchant_id', $merchantId)
+                ->whereIn('assortment_group_id', $groupIds)
+                ->pluck('branch_id')
+                ->map(static fn ($id): int => (int) $id)
+                ->all();
+
+            foreach ($groupBranchIds as $branchId) {
+                $affectedBranchIds[$branchId] = $branchId;
+            }
+        }
+
+        foreach (array_values($affectedBranchIds) as $branchId) {
+            $this->rebuildBranch($branchId);
+        }
+
+        return count($affectedBranchIds);
+    }
+
     public function refreshVariants(array $variantIds): void
     {
         $merchantId = $this->merchantId();

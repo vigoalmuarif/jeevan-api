@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace Modules\Sales\Services\Pricing;
 
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Enums\ReasonCategory;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Product\Enums\BundlePricingMode;
 use Modules\Product\Enums\BundleType;
 use Modules\Product\Models\ModifierOption;
@@ -85,13 +85,13 @@ class PricingPipelineService
         // 1. Batch-load variant units, sold-out 86, branch active products, prices, modifiers, and preset discounts (ZERO N+1).
         $unitIds = collect($rawItems)->pluck('product_variant_unit_id')->map(fn ($id) => (int) $id)->unique()->all();
 
-        $hasTaxSchema = Schema::hasTable('taxes') && Schema::hasColumn('products', 'tax_id');
+        $hasTaxSchema = SchemaCache::hasTable('taxes') && SchemaCache::hasColumn('products', 'tax_id');
+        $hasSendToKitchenCol = SchemaCache::hasColumn('products', 'send_to_kitchen');
+        $productSelectCols = 'id,name,track_stock,can_be_sold,is_taxable,'.($hasTaxSchema ? 'tax_id,' : '').'tax_rate,is_active'.($hasSendToKitchenCol ? ',send_to_kitchen' : '');
         $productWith = [
             'unit:id,name,code',
             'variant:id,product_id,name,sku,is_active',
-            $hasTaxSchema
-                ? 'variant.product:id,name,track_stock,can_be_sold,is_taxable,tax_id,tax_rate,is_active'
-                : 'variant.product:id,name,track_stock,can_be_sold,is_taxable,tax_rate,is_active',
+            'variant.product:'.$productSelectCols,
         ];
         if ($hasTaxSchema) {
             $productWith[] = 'variant.product.tax:id,type,rate';
@@ -111,7 +111,7 @@ class PricingPipelineService
             ->values()
             ->all();
 
-        if ($checkSoldOut && ! empty($variantIds) && Schema::hasTable('branch_sold_out_items')) {
+        if ($checkSoldOut && ! empty($variantIds) && SchemaCache::hasTable('branch_sold_out_items')) {
             $today = now()->toDateString();
             $soldOutVariantIds = DB::table('branch_sold_out_items')
                 ->where('merchant_id', $merchantId)
@@ -158,7 +158,7 @@ class PricingPipelineService
             ->all();
 
         $presetsById = collect();
-        if (! empty($requestedDiscountIds) && Schema::hasTable('sales_discounts')) {
+        if (! empty($requestedDiscountIds) && SchemaCache::hasTable('sales_discounts')) {
             $presetsById = SalesDiscount::query()
                 ->where('merchant_id', $merchantId)
                 ->where('is_active', true)
@@ -236,7 +236,7 @@ class PricingPipelineService
         $modifierOptionsById = collect();
         $productModifierRules = [];
 
-        if (Schema::hasTable('modifier_options') && Schema::hasTable('modifier_groups') && Schema::hasTable('product_modifier_groups')) {
+        if (SchemaCache::hasTable('modifier_options') && SchemaCache::hasTable('modifier_groups') && SchemaCache::hasTable('product_modifier_groups')) {
             if (! empty($allModifierOptionIds)) {
                 $modifierOptionsById = ModifierOption::query()
                     ->where('merchant_id', $merchantId)
@@ -275,7 +275,7 @@ class PricingPipelineService
         $bundlesByProduct = collect();
         $componentPricesByUnitId = [];
         $componentSoldOutVariantMap = [];
-        if (! empty($productIds) && Schema::hasTable('product_bundles') && Schema::hasTable('product_bundle_items')) {
+        if (! empty($productIds) && SchemaCache::hasTable('product_bundles') && SchemaCache::hasTable('product_bundle_items')) {
             $bundlesByProduct = ProductBundle::query()
                 ->where('merchant_id', $merchantId)
                 ->whereIn('product_id', $productIds)
@@ -307,7 +307,7 @@ class PricingPipelineService
                     );
                 }
 
-                if ($checkSoldOut && Schema::hasTable('branch_sold_out_items')) {
+                if ($checkSoldOut && SchemaCache::hasTable('branch_sold_out_items')) {
                     $allCompVarIds = $bundlesByProduct
                         ->flatMap(fn (ProductBundle $b) => $b->items->pluck('product_variant_id'))
                         ->map(fn ($id) => (int) $id)
@@ -485,6 +485,9 @@ class PricingPipelineService
                 'notes' => $row['notes'] ?? null,
                 'course_number' => max(1, min(3, (int) ($row['course_number'] ?? 1))),
                 'is_held_for_kitchen' => (bool) ($row['is_held_for_kitchen'] ?? false),
+                'send_to_kitchen' => array_key_exists('send_to_kitchen', $row) && $row['send_to_kitchen'] !== null
+                    ? (bool) $row['send_to_kitchen']
+                    : (bool) ($product->send_to_kitchen ?? true),
             ];
         }
 
@@ -1184,7 +1187,7 @@ class PricingPipelineService
             : null;
         $policyRequiresReason = (bool) ($discountPolicy['require_reason_for_manual_discount'] ?? false);
 
-        $hasPermissionTables = Schema::hasTable('roles') && Schema::hasTable('permissions');
+        $hasPermissionTables = SchemaCache::hasTable('roles') && SchemaCache::hasTable('permissions');
         $userCanOverride = $actingUser !== null && $hasPermissionTables && (
             (method_exists($actingUser, 'hasRole') && $actingUser->hasRole('owner'))
             || (method_exists($actingUser, 'can') && $actingUser->can('sales.discount.override'))
@@ -1222,7 +1225,7 @@ class PricingPipelineService
         $resolvedReasonCodeId = null;
         $reasonCodeRequiresApproval = false;
         $reasonCodeRequiresNote = false;
-        if ($reasonCodeId !== null && Schema::hasTable('reason_codes')) {
+        if ($reasonCodeId !== null && SchemaCache::hasTable('reason_codes')) {
             $rc = DB::table('reason_codes')
                 ->where('id', $reasonCodeId)
                 ->where('merchant_id', $merchantId)

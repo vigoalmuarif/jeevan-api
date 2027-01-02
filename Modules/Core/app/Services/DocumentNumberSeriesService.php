@@ -7,10 +7,10 @@ namespace Modules\Core\Services;
 use Carbon\CarbonInterface;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Modules\Core\Abstracts\BaseService;
 use Modules\Core\Enums\DocumentSeriesType;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Core\Models\DocumentNumberSeries;
 
 class DocumentNumberSeriesService extends BaseService
@@ -30,7 +30,7 @@ class DocumentNumberSeriesService extends BaseService
         $query = DocumentNumberSeries::query()
             ->where('merchant_id', $merchantId);
 
-        if (! empty($filters['module']) && in_array((string) $filters['module'], ['sales', 'purchase', 'inventory'], true)) {
+        if (! empty($filters['module']) && in_array((string) $filters['module'], ['sales', 'purchase', 'inventory', 'finance'], true)) {
             $query->where('module', (string) $filters['module']);
         }
 
@@ -148,7 +148,7 @@ class DocumentNumberSeriesService extends BaseService
      */
     public function resolveRuntimeConfig(int $merchantId, string $documentType, ?CarbonInterface $now = null): ?array
     {
-        if (! Schema::hasTable('document_number_series')) {
+        if (! SchemaCache::hasTable('document_number_series')) {
             return null;
         }
 

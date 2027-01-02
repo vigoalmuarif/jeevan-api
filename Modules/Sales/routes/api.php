@@ -7,14 +7,17 @@ use Modules\Sales\Http\Controllers\CashierShiftController;
 use Modules\Sales\Http\Controllers\KitchenDisplayController;
 use Modules\Sales\Http\Controllers\KitchenVoidReportController;
 use Modules\Sales\Http\Controllers\PosCatalogController;
+use Modules\Sales\Http\Controllers\PosCustomerDisplayController;
 use Modules\Sales\Http\Controllers\PosDeviceController;
 use Modules\Sales\Http\Controllers\PosPinController;
 use Modules\Sales\Http\Controllers\PosSettingsController;
 use Modules\Sales\Http\Controllers\PricingEvaluateController;
 use Modules\Sales\Http\Controllers\PromotionController;
+use Modules\Sales\Http\Controllers\PublicCustomerDisplayController;
 use Modules\Sales\Http\Controllers\PublicQrOrderController;
 use Modules\Sales\Http\Controllers\QrOrderController;
 use Modules\Sales\Http\Controllers\SalesDiscountController;
+use Modules\Sales\Http\Controllers\SalesReportController;
 use Modules\Sales\Http\Controllers\SalesReturnController;
 use Modules\Sales\Http\Controllers\SalesTransactionController;
 use Modules\Sales\Http\Controllers\TableManagementController;
@@ -63,6 +66,21 @@ Route::middleware([
         Route::post('{device}/revoke', [PosDeviceController::class, 'revoke'])
             ->whereNumber('device')
             ->middleware('role_or_permission:owner|sales.device.manage');
+        Route::post('{device}/customer-display/unbind', [PosDeviceController::class, 'unbindCustomerDisplay'])
+            ->whereNumber('device')
+            ->middleware('role_or_permission:owner|sales.device.manage');
+    });
+
+    // Customer Facing Display (CFD) — 1-to-1 Companion Pairing ke PosDevice aktif
+    Route::prefix('pos/customer-display')->middleware('pos.device.registered')->group(function () {
+        Route::get('status', [PosCustomerDisplayController::class, 'status'])
+            ->middleware('role_or_permission:owner|sales.pos.access|sales.device.view|sales.device.manage');
+        Route::post('pairing-code', [PosCustomerDisplayController::class, 'generatePairingCode'])
+            ->middleware(['role_or_permission:owner|sales.pos.access|sales.device.manage', 'throttle:10,1']);
+        Route::post('push', [PosCustomerDisplayController::class, 'push'])
+            ->middleware(['role_or_permission:owner|sales.pos.access', 'throttle:180,1']);
+        Route::post('unbind', [PosCustomerDisplayController::class, 'unbind'])
+            ->middleware('role_or_permission:owner|sales.pos.access|sales.device.manage');
     });
 
     // POS Catalog & Options
@@ -312,6 +330,25 @@ Route::middleware([
         });
     });
 
+    // Sales Core Reports (Ringkasan Penjualan, Produk/Kategori, Metode Pembayaran & Channel, Pajak)
+    Route::prefix('reports')->middleware('role_or_permission:owner|sales.view|sales.report')->group(function () {
+        Route::get('options', [SalesReportController::class, 'options']);
+        Route::get('summary', [SalesReportController::class, 'summary']);
+        Route::get('summary/export', [SalesReportController::class, 'exportSummary']);
+        Route::get('items', [SalesReportController::class, 'items']);
+        Route::get('items/export', [SalesReportController::class, 'exportItems']);
+        Route::get('payments', [SalesReportController::class, 'payments']);
+        Route::get('payments/export', [SalesReportController::class, 'exportPayments']);
+        Route::get('taxes', [SalesReportController::class, 'taxes']);
+        Route::get('taxes/export', [SalesReportController::class, 'exportTaxes']);
+        Route::get('discounts', [SalesReportController::class, 'discounts']);
+        Route::get('discounts/export', [SalesReportController::class, 'exportDiscounts']);
+        Route::get('shifts', [SalesReportController::class, 'shifts']);
+        Route::get('shifts/export', [SalesReportController::class, 'exportShifts']);
+        Route::get('fnb-analytics', [SalesReportController::class, 'fnbAnalytics']);
+        Route::get('fnb-analytics/export', [SalesReportController::class, 'exportFnbAnalytics']);
+    });
+
     // Kitchen Void Audit Report (Anti-Fraud Laporan Pembatalan Item Dapur)
     Route::prefix('reports/kitchen-voids')->group(function () {
         Route::get('/', [KitchenVoidReportController::class, 'index'])
@@ -360,4 +397,14 @@ Route::prefix('public/qr/{token}')->group(function () {
         ->middleware('throttle:10,1');
     Route::get('orders/{orderCode}', [PublicQrOrderController::class, 'orderStatus'])
         ->middleware('throttle:60,1');
+});
+
+// Public Paired Customer Facing Display (Tanpa auth:merchant — bebas konflik Single Active Session DEC-14)
+Route::prefix('public/customer-display')->group(function () {
+    Route::post('pair', [PublicCustomerDisplayController::class, 'pair'])
+        ->middleware('throttle:10,1');
+    Route::get('session', [PublicCustomerDisplayController::class, 'session'])
+        ->middleware('throttle:60,1');
+    Route::post('broadcasting/auth', [PublicCustomerDisplayController::class, 'broadcastAuth'])
+        ->middleware('throttle:30,1');
 });

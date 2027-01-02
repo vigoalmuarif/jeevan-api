@@ -7,18 +7,52 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
 use Illuminate\Validation\Rule;
 use Modules\Core\Abstracts\BaseController;
+use Modules\Inventory\Http\Requests\ImportStockAdjustmentRequest;
 use Modules\Inventory\Http\Requests\StockAdjustmentIndexRequest;
 use Modules\Inventory\Http\Requests\StoreStockAdjustmentRequest;
 use Modules\Inventory\Http\Requests\UpdateStockAdjustmentRequest;
 use Modules\Inventory\Http\Requests\VoidStockAdjustmentRequest;
+use Modules\Inventory\Services\StockAdjustmentImportService;
 use Modules\Inventory\Services\StockAdjustmentService;
 use Modules\Inventory\Transformers\StockAdjustmentListResource;
 use Modules\Inventory\Transformers\StockAdjustmentResource;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class StockAdjustmentController extends BaseController
 {
-    public function __construct(protected StockAdjustmentService $stockAdjustmentService) {}
+    public function __construct(
+        protected StockAdjustmentService $stockAdjustmentService,
+        protected StockAdjustmentImportService $stockAdjustmentImportService,
+    ) {}
+
+    public function importTemplate(): BinaryFileResponse
+    {
+        return $this->stockAdjustmentImportService->downloadTemplate();
+    }
+
+    public function importPreview(ImportStockAdjustmentRequest $request): JsonResponse
+    {
+        $result = $this->stockAdjustmentImportService->preview(
+            file: $request->file('file'),
+            options: $request->validated(),
+        );
+
+        return $this->success(
+            $result,
+            $result['valid'] ? 'Validasi berhasil tanpa error.' : 'Ditemukan kesalahan validasi pada file Excel.',
+        );
+    }
+
+    public function importCommit(ImportStockAdjustmentRequest $request): JsonResponse
+    {
+        $result = $this->stockAdjustmentImportService->import(
+            file: $request->file('file'),
+            options: $request->validated(),
+        );
+
+        return $this->created($result, 'Import penyesuaian stok berhasil diselesaikan.');
+    }
 
     public function index(StockAdjustmentIndexRequest $request): AnonymousResourceCollection
     {

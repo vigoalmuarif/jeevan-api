@@ -37,6 +37,8 @@ class SalesTransactionItem extends BaseModel
             'tax_amount' => 'decimal:2',
             'subtotal' => 'decimal:2',
             'total' => 'decimal:2',
+            'is_held_for_kitchen' => 'boolean',
+            'send_to_kitchen' => 'boolean',
         ];
     }
 

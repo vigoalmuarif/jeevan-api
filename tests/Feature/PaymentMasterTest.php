@@ -966,6 +966,23 @@ class PaymentMasterTest extends TestCase
         ]);
 
         $salesService = app(SalesTransactionService::class);
+
+        // Enforce requires_reference = true on QRIS BCA
+        try {
+            $salesService->create([
+                'branch_id' => $branch->id,
+                'status' => 'completed',
+                'items' => [['product_variant_unit_id' => $pvu->id, 'quantity' => 1]],
+                'payments' => [[
+                    'payment_method_id' => $qrisBca->id,
+                    'amount' => 100000,
+                ]],
+            ]);
+            $this->fail('Expected ValidationException when reference_number is missing for requires_reference payment method.');
+        } catch (ValidationException $e) {
+            $this->assertArrayHasKey('payments.0.reference_number', $e->errors());
+        }
+
         $tx = $salesService->create([
             'branch_id' => $branch->id,
             'status' => 'completed',

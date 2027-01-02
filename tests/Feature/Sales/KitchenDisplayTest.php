@@ -18,7 +18,9 @@ use Tests\TestCase;
 class KitchenDisplayTest extends TestCase
 {
     private Merchant $cafeMerchant;
+
     private KitchenDisplayService $kdsService;
+
     private TableManagementService $tableService;
 
     protected function setUp(): void
@@ -209,6 +211,118 @@ class KitchenDisplayTest extends TestCase
         $this->assertCount(0, $this->kdsService->listTickets(1, $kitchen['id']));
     }
 
+    public function test_skips_non_kitchen_products_and_respects_cart_override_and_branch_kds_toggle(): void
+    {
+        $kitchen = $this->kdsService->createStation([
+            'branch_id' => 1,
+            'code' => 'KITCHEN',
+            'name' => 'Dapur Makanan',
+            'is_default' => true,
+            'category_ids' => [1],
+        ]);
+
+        // Tambah produk non-makanan (Rokok) dengan send_to_kitchen = false
+        DB::table('products')->insert([
+            'id' => 3,
+            'merchant_id' => 1,
+            'name' => 'Rokok Sampoerna',
+            'type' => 'product',
+            'track_stock' => false,
+            'can_be_sold' => true,
+            'send_to_kitchen' => false,
+            'is_taxable' => false,
+            'tax_rate' => 0,
+            'is_active' => true,
+        ]);
+        DB::table('product_variants')->insert([
+            'id' => 30,
+            'merchant_id' => 1,
+            'product_id' => 3,
+            'name' => '16 Batang',
+            'sku' => 'RKK-01',
+            'is_active' => true,
+        ]);
+        DB::table('product_variant_units')->insert([
+            'id' => 300,
+            'merchant_id' => 1,
+            'product_variant_id' => 30,
+            'unit_id' => 1,
+            'conversion_value' => 1,
+            'is_base' => true,
+            'cost' => 28000,
+            'default_price' => 35000,
+            'is_active' => true,
+        ]);
+        DB::table('branch_active_products')->insert([
+            'merchant_id' => 1,
+            'branch_id' => 1,
+            'product_variant_id' => 30,
+            'source' => 'assortment',
+            'resolved_at' => now(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $t1 = $this->tableService->createTable(['branch_id' => 1, 'code' => 'T-02', 'name' => 'Meja 2']);
+        $t2 = $this->tableService->createTable(['branch_id' => 1, 'code' => 'T-03', 'name' => 'Meja 3']);
+        $t3 = $this->tableService->createTable(['branch_id' => 1, 'code' => 'T-04', 'name' => 'Meja 4']);
+
+        // 1. Pesanan hanya Rokok (send_to_kitchen = false) -> 0 tiket KDS
+        $this->tableService->saveTableOrder($t1['id'], [
+            'guest_count' => 1,
+            'items' => [
+                ['product_variant_unit_id' => 300, 'quantity' => 1],
+            ],
+        ]);
+        $this->assertCount(0, $this->kdsService->listTickets(1));
+
+        // 2. Pesanan campuran Mie Goreng + Rokok -> hanya Mie Goreng masuk KDS
+        $this->tableService->saveTableOrder($t2['id'], [
+            'guest_count' => 2,
+            'items' => [
+                ['product_variant_unit_id' => 100, 'quantity' => 1],
+                ['product_variant_unit_id' => 300, 'quantity' => 2],
+            ],
+        ]);
+        $ticketsAfterMixed = $this->kdsService->listTickets(1, $kitchen['id']);
+        $this->assertCount(1, $ticketsAfterMixed);
+        $this->assertCount(1, $ticketsAfterMixed[0]['items']);
+        $this->assertSame('Mie Goreng', $ticketsAfterMixed[0]['items'][0]['item_name']);
+
+        // 3. Override di Cart: Mie Goreng dimatikan (send_to_kitchen = false), Rokok dinyalakan (send_to_kitchen = true)
+        $this->tableService->saveTableOrder($t3['id'], [
+            'guest_count' => 1,
+            'items' => [
+                ['product_variant_unit_id' => 100, 'quantity' => 1, 'send_to_kitchen' => false],
+                ['product_variant_unit_id' => 300, 'quantity' => 1, 'send_to_kitchen' => true],
+            ],
+        ]);
+        $ticketsAfterOverride = $this->kdsService->listTickets(1, $kitchen['id']);
+        $this->assertCount(2, $ticketsAfterOverride);
+        $overrideTicket = collect($ticketsAfterOverride)->firstWhere('table_code', 'T-04');
+        $this->assertNotNull($overrideTicket);
+        $this->assertCount(1, $overrideTicket['items']);
+        $this->assertSame('Rokok Sampoerna', $overrideTicket['items'][0]['item_name']);
+
+        // 4. Nonaktifkan KDS di cabang 1 -> pesanan baru Mie Goreng tidak membuat tiket KDS baru
+        DB::table('branch_pos_settings')->insert([
+            'merchant_id' => 1,
+            'branch_id' => 1,
+            'extra_config' => json_encode(['enable_kitchen_display' => false]),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        $t4 = $this->tableService->createTable(['branch_id' => 1, 'code' => 'T-05', 'name' => 'Meja 5']);
+        $this->tableService->saveTableOrder($t4['id'], [
+            'guest_count' => 1,
+            'items' => [
+                ['product_variant_unit_id' => 100, 'quantity' => 1, 'send_to_kitchen' => true],
+            ],
+        ]);
+        $this->assertCount(2, $this->kdsService->listTickets(1, $kitchen['id']));
+    }
+
     private function createSchema(): void
     {
         Schema::create('merchants', function (Blueprint $table) {
@@ -304,6 +418,7 @@ class KitchenDisplayTest extends TestCase
             $table->string('type')->default('product');
             $table->boolean('track_stock')->default(true);
             $table->boolean('can_be_sold')->default(true);
+            $table->boolean('send_to_kitchen')->default(true);
             $table->boolean('is_taxable')->default(false);
             $table->decimal('tax_rate', 5, 2)->default(0);
             $table->boolean('is_active')->default(true);
@@ -523,6 +638,16 @@ class KitchenDisplayTest extends TestCase
             $table->decimal('subtotal', 15, 2)->default(0);
             $table->decimal('total', 15, 2)->default(0);
             $table->text('notes')->nullable();
+            $table->unsignedTinyInteger('course_number')->default(1);
+            $table->boolean('is_held_for_kitchen')->default(false);
+            $table->boolean('send_to_kitchen')->default(true);
+            $table->timestamps();
+        });
+        Schema::create('branch_pos_settings', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('merchant_id');
+            $table->unsignedBigInteger('branch_id');
+            $table->json('extra_config')->nullable();
             $table->timestamps();
         });
         Schema::create('sales_transaction_item_modifiers', function (Blueprint $table) {

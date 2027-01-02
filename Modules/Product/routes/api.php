@@ -8,6 +8,7 @@ use Modules\Product\Http\Controllers\ModifierGroupController;
 use Modules\Product\Http\Controllers\PriceListController;
 use Modules\Product\Http\Controllers\ProductBundleController;
 use Modules\Product\Http\Controllers\ProductController;
+use Modules\Product\Http\Controllers\ProductImportController;
 use Modules\Product\Http\Controllers\ProductPriceController;
 use Modules\Product\Http\Controllers\ProductRecipeController;
 use Modules\Product\Http\Controllers\ProductVariantUnitController;
@@ -21,6 +22,18 @@ Route::middleware([
     ->group(function () {
         Route::get('products', [ProductController::class, 'index'])->middleware('role_or_permission:owner|product.view');
         Route::post('products', [ProductController::class, 'store'])->middleware('role_or_permission:owner|product.create');
+
+        // Import Produk Massal Berbasis Excel (Laravel Excel v4)
+        Route::get('products/imports/template', [ProductImportController::class, 'downloadTemplate'])->middleware('role_or_permission:owner|product.create|product.update');
+        Route::get('products/imports/export', [ProductImportController::class, 'exportCatalog'])->middleware('role_or_permission:owner|product.view|product.create|product.update');
+        Route::get('products/imports', [ProductImportController::class, 'index'])->middleware('role_or_permission:owner|product.create|product.update');
+        Route::post('products/imports', [ProductImportController::class, 'store'])->middleware(['role_or_permission:owner|product.create', 'throttle:10,1']);
+        Route::get('products/imports/{importJob}', [ProductImportController::class, 'show'])->whereNumber('importJob')->middleware('role_or_permission:owner|product.create|product.update');
+        Route::get('products/imports/{importJob}/errors', [ProductImportController::class, 'errors'])->whereNumber('importJob')->middleware('role_or_permission:owner|product.create|product.update');
+        Route::get('products/imports/{importJob}/error-report', [ProductImportController::class, 'downloadErrorReport'])->whereNumber('importJob')->middleware('role_or_permission:owner|product.create|product.update');
+        Route::post('products/imports/{importJob}/execute', [ProductImportController::class, 'execute'])->whereNumber('importJob')->middleware('role_or_permission:owner|product.create');
+        Route::delete('products/imports/{importJob}', [ProductImportController::class, 'cancel'])->whereNumber('importJob')->middleware('role_or_permission:owner|product.create');
+
         Route::get('products/{product}', [ProductController::class, 'show'])->whereNumber('product')->middleware('role_or_permission:owner|product.view');
         Route::post('products/{product}', [ProductController::class, 'update'])->whereNumber('product')->middleware('role_or_permission:owner|product.update');
         Route::patch('products/{product}', [ProductController::class, 'update'])->whereNumber('product')->middleware('role_or_permission:owner|product.update');
@@ -34,6 +47,10 @@ Route::middleware([
 
         Route::get('price-lists', [PriceListController::class, 'index'])->middleware('role_or_permission:owner|product.view');
         Route::post('price-lists', [PriceListController::class, 'store'])->middleware('role_or_permission:owner|product.create');
+        Route::get('price-lists/import/template', [PriceListController::class, 'importTemplate'])->middleware('role_or_permission:owner|product.update');
+        Route::get('price-lists/import/export', [PriceListController::class, 'exportExcel'])->middleware('role_or_permission:owner|product.view|product.update');
+        Route::post('price-lists/import/preview', [PriceListController::class, 'importPreview'])->middleware(['role_or_permission:owner|product.update', 'throttle:15,1']);
+        Route::post('price-lists/import', [PriceListController::class, 'importCommit'])->middleware(['role_or_permission:owner|product.update', 'throttle:15,1']);
         Route::get('price-lists/{priceList}', [PriceListController::class, 'show'])->whereNumber('priceList')->middleware('role_or_permission:owner|product.view');
         Route::patch('price-lists/{priceList}', [PriceListController::class, 'update'])->whereNumber('priceList')->middleware('role_or_permission:owner|product.update');
         Route::delete('price-lists/{priceList}', [PriceListController::class, 'destroy'])->whereNumber('priceList')->middleware('role_or_permission:owner|product.delete');
@@ -66,6 +83,10 @@ Route::middleware([
 
         Route::get('recipes', [ProductRecipeController::class, 'index'])->middleware('role_or_permission:owner|product.view');
         Route::get('recipes/ingredients', [ProductRecipeController::class, 'ingredients'])->middleware('role_or_permission:owner|product.view');
+        Route::get('recipes/import/template', [ProductRecipeController::class, 'importTemplate'])->middleware('role_or_permission:owner|product.update');
+        Route::get('recipes/import/export', [ProductRecipeController::class, 'exportExcel'])->middleware('role_or_permission:owner|product.view|product.update');
+        Route::post('recipes/import/preview', [ProductRecipeController::class, 'importPreview'])->middleware(['role_or_permission:owner|product.update', 'throttle:15,1']);
+        Route::post('recipes/import', [ProductRecipeController::class, 'importCommit'])->middleware(['role_or_permission:owner|product.update', 'throttle:15,1']);
         Route::get('variants/{variant}/recipe', [ProductRecipeController::class, 'show'])->whereNumber('variant')->middleware('role_or_permission:owner|product.view');
         Route::put('variants/{variant}/recipe', [ProductRecipeController::class, 'upsert'])->whereNumber('variant')->middleware('role_or_permission:owner|product.update');
         Route::delete('variants/{variant}/recipe', [ProductRecipeController::class, 'destroy'])->whereNumber('variant')->middleware('role_or_permission:owner|product.update');

@@ -25,6 +25,10 @@ enum DocumentSeriesType: string
     case StockRequest = 'stock_request';
     case StockOpname = 'stock_opname';
 
+    // Finance
+    case CashTransaction = 'cash_transaction';
+    case CashTransfer = 'cash_transfer';
+
     public function module(): string
     {
         return match ($this) {
@@ -32,6 +36,7 @@ enum DocumentSeriesType: string
             self::PurchaseRequest, self::PurchaseOrder, self::GoodsReceipt,
             self::PurchaseInvoice, self::PurchasePayment, self::PurchaseReturn => 'purchase',
             self::StockTransfer, self::StockAdjustment, self::StockRequest, self::StockOpname => 'inventory',
+            self::CashTransaction, self::CashTransfer => 'finance',
         };
     }
 
@@ -41,6 +46,7 @@ enum DocumentSeriesType: string
             'sales' => 'Penjualan & POS',
             'purchase' => 'Pembelian',
             'inventory' => 'Inventori',
+            'finance' => 'Kas & Bank',
             default => $this->module(),
         };
     }
@@ -61,6 +67,8 @@ enum DocumentSeriesType: string
             self::StockAdjustment => 'Penyesuaian Stok',
             self::StockRequest => 'Permintaan Stok',
             self::StockOpname => 'Stock Opname',
+            self::CashTransaction => 'Transaksi Kas & Bank',
+            self::CashTransfer => 'Transfer Antar Akun Kas',
         };
     }
 
@@ -80,6 +88,8 @@ enum DocumentSeriesType: string
             self::StockAdjustment => 'ADJ',
             self::StockRequest => 'STR',
             self::StockOpname => 'OPN',
+            self::CashTransaction => 'CSH',
+            self::CashTransfer => 'CTRF',
         };
     }
 

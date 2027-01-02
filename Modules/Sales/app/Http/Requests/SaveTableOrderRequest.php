@@ -39,6 +39,7 @@ class SaveTableOrderRequest extends FormRequest
             'items.*.notes' => ['nullable', 'string', 'max:255'],
             'items.*.course_number' => ['nullable', 'integer', 'min:1', 'max:3'],
             'items.*.is_held_for_kitchen' => ['nullable', 'boolean'],
+            'items.*.send_to_kitchen' => ['nullable', 'boolean'],
             'items.*.modifiers' => ['nullable', 'array'],
             'items.*.modifiers.*.modifier_option_id' => ['required_with:items.*.modifiers', 'integer', 'min:1'],
             'items.*.modifiers.*.quantity' => ['nullable', 'integer', 'min:1', 'max:99'],

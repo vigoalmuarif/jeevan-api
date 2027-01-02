@@ -13,6 +13,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
+use Maatwebsite\Excel\Facades\Excel;
 use Modules\Core\Helpers\MerchantContext;
 use Modules\Core\Support\DataTableConfig;
 use Modules\Core\Support\ServerSideTable;
@@ -21,12 +22,16 @@ use Modules\Inventory\Enums\StockOpnameCountMode;
 use Modules\Inventory\Enums\StockOpnameReconciliationMode;
 use Modules\Inventory\Enums\StockOpnameStatus;
 use Modules\Inventory\Enums\StockOpnameType;
+use Modules\Inventory\Excel\StockOpnameWorksheetExport;
 use Modules\Inventory\Models\StockOpname;
 use Modules\Inventory\Models\StockOpnameItem;
 use Modules\Inventory\Models\StockOpnameItemBatch;
+use Modules\Product\Excel\ProductImportSchema;
+use Modules\Product\Excel\RawSheetRowsCollector;
 use Spatie\QueryBuilder\AllowedFilter;
 use Spatie\QueryBuilder\AllowedSort;
 use Spatie\QueryBuilder\QueryBuilder;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class StockOpnameService
@@ -1717,6 +1722,115 @@ class StockOpnameService
         ]);
     }
 
+    public function downloadExportWorksheetExcel(int $id): BinaryFileResponse
+    {
+        $merchantId = $this->requireMerchant();
+        $tz = $this->resolveMerchantTimezone();
+
+        $opname = $this->model->newQuery()
+            ->where('merchant_id', $merchantId)
+            ->findOrFail($id);
+
+        $this->assertCanAccessWarehouse($merchantId, (int) $opname->warehouse_id);
+
+        $isBlindMasked = $opname->count_mode === StockOpnameCountMode::Blind
+            && $opname->status === StockOpnameStatus::InProgress;
+
+        $headers = [
+            'SKU',
+            'Nama Produk',
+            'Varian',
+            'Satuan',
+            'Lacak Batch',
+            'No Batch',
+            'Tanggal Expired (YYYY-MM-DD)',
+        ];
+        if (! $isBlindMasked) {
+            $headers[] = 'Stok Sistem';
+        }
+        $headers[] = 'Jumlah Hitung Fisik';
+        $headers[] = 'Aksi Expired (keep_expired/write_off_on_post)';
+        $headers[] = 'Catatan';
+
+        $dbRows = DB::table('stock_opname_items as oi')
+            ->join('product_variants as pv', 'pv.id', '=', 'oi.product_variant_id')
+            ->join('products as p', 'p.id', '=', 'pv.product_id')
+            ->join('units as u', 'u.id', '=', 'oi.unit_id')
+            ->where('oi.merchant_id', $merchantId)
+            ->where('oi.stock_opname_id', $opname->id)
+            ->orderBy('p.name')
+            ->orderBy('pv.sku')
+            ->get([
+                'oi.id', 'pv.sku', 'p.name as product_name', 'pv.name as variant_name',
+                'u.code as unit_code', 'u.name as unit_name', 'oi.conversion_rate',
+                'oi.is_batch_tracked', 'oi.system_quantity', 'oi.counted_unit_quantity', 'oi.notes',
+            ]);
+
+        $batchesByItem = DB::table('stock_opname_item_batches')
+            ->where('merchant_id', $merchantId)
+            ->whereIn('stock_opname_item_id', $dbRows->pluck('id')->all() ?: [0])
+            ->orderBy('expiry_date')
+            ->get()
+            ->groupBy('stock_opname_item_id');
+
+        $excelRows = [];
+
+        foreach ($dbRows as $r) {
+            $unitLabel = $r->unit_code ?: $r->unit_name;
+            $conv = (float) $r->conversion_rate > 0 ? (float) $r->conversion_rate : 1.0;
+
+            if ($r->is_batch_tracked) {
+                $itemBatches = $batchesByItem->get($r->id, collect());
+                if ($itemBatches->isNotEmpty()) {
+                    foreach ($itemBatches as $b) {
+                        $row = [
+                            (string) $r->sku,
+                            (string) $r->product_name,
+                            (string) ($r->variant_name ?? ''),
+                            (string) $unitLabel,
+                            'YA',
+                            (string) ($b->batch_number ?? ''),
+                            $b->expiry_date ? Carbon::parse((string) $b->expiry_date)->toDateString() : '',
+                        ];
+                        if (! $isBlindMasked) {
+                            $row[] = round((float) $b->system_quantity, 4);
+                        }
+                        $row[] = $b->counted_quantity !== null ? round((float) $b->counted_quantity, 4) : '';
+                        $row[] = (string) ($b->expired_action ?? 'keep_expired');
+                        $row[] = (string) ($b->notes ?? '');
+                        $excelRows[] = $row;
+                    }
+
+                    continue;
+                }
+            }
+
+            $row = [
+                (string) $r->sku,
+                (string) $r->product_name,
+                (string) ($r->variant_name ?? ''),
+                (string) $unitLabel,
+                $r->is_batch_tracked ? 'YA' : 'TIDAK',
+                '',
+                '',
+            ];
+            if (! $isBlindMasked) {
+                $row[] = round((float) $r->system_quantity / $conv, 4);
+            }
+            $row[] = $r->counted_unit_quantity !== null ? round((float) $r->counted_unit_quantity, 4) : '';
+            $row[] = 'keep_expired';
+            $row[] = (string) ($r->notes ?? '');
+            $excelRows[] = $row;
+        }
+
+        $filename = 'lembar-kerja-opname-'.$opname->document_number.'-'.now($tz)->format('Ymd-His').'.xlsx';
+
+        return Excel::download(
+            new StockOpnameWorksheetExport($headers, $excelRows, $isBlindMasked),
+            $filename,
+        );
+    }
+
     public function importWorksheetCsv(int $id, UploadedFile $file): array
     {
         $merchantId = $this->requireMerchant();
@@ -1727,23 +1841,43 @@ class StockOpnameService
         $this->assertCanAccessWarehouse($merchantId, (int) $opname->warehouse_id);
 
         if ($opname->status !== StockOpnameStatus::InProgress) {
-            throw ValidationException::withMessages(['status' => 'Import CSV hanya dapat dilakukan saat opname berstatus Sedang Dihitung.']);
+            throw ValidationException::withMessages(['status' => 'Import lembar kerja hanya dapat dilakukan saat opname berstatus Sedang Dihitung.']);
         }
 
         $path = $file->getRealPath();
-        $handle = $path ? fopen($path, 'r') : false;
-        if ($handle === false) {
-            throw ValidationException::withMessages(['file' => 'File CSV tidak dapat dibaca.']);
+        if (! $path || ! is_file($path)) {
+            throw ValidationException::withMessages(['file' => 'File lembar kerja tidak dapat dibaca.']);
         }
 
-        $header = fgetcsv($handle);
-        if (! is_array($header) || $header === []) {
+        $extension = strtolower((string) $file->getClientOriginalExtension());
+        $rawRows = [];
+
+        if (in_array($extension, ['xlsx', 'xls'], true)) {
+            try {
+                $collector = new RawSheetRowsCollector;
+                Excel::import($collector, $path);
+                $rawRows = $collector->rows;
+            } catch (\Throwable) {
+                throw ValidationException::withMessages(['file' => 'File Excel lembar kerja tidak dapat dibaca atau rusak.']);
+            }
+        } else {
+            $handle = fopen($path, 'r');
+            if ($handle === false) {
+                throw ValidationException::withMessages(['file' => 'File CSV tidak dapat dibaca.']);
+            }
+            while (($cols = fgetcsv($handle)) !== false) {
+                $rawRows[] = $cols;
+            }
             fclose($handle);
-            throw ValidationException::withMessages(['file' => 'File CSV kosong atau header tidak valid.']);
+        }
+
+        $header = $rawRows[0] ?? null;
+        if (! is_array($header) || $header === []) {
+            throw ValidationException::withMessages(['file' => 'File lembar kerja kosong atau header tidak valid.']);
         }
 
         // Bersihkan UTF-8 BOM dari header pertama
-        $header[0] = preg_replace('/^\xEF\xBB\xBF/', '', (string) $header[0]);
+        $header[0] = preg_replace('/^\xEF\xBB\xBF/', '', (string) ($header[0] ?? ''));
         $normalizedHeaders = array_map(static fn ($h) => strtolower(trim((string) $h)), $header);
 
         $skuIdx = array_search('sku', $normalizedHeaders, true);
@@ -1772,9 +1906,8 @@ class StockOpnameService
         $notesIdx = array_search('catatan', $normalizedHeaders, true);
 
         if ($skuIdx === false || $qtyIdx === false) {
-            fclose($handle);
             throw ValidationException::withMessages([
-                'file' => 'Header CSV wajib memiliki kolom "SKU" dan "Jumlah Hitung Fisik". Gunakan file hasil Export Lembar Kerja.',
+                'file' => 'Header file wajib memiliki kolom "SKU" dan "Jumlah Hitung Fisik". Gunakan file hasil Export Lembar Kerja.',
             ]);
         }
 
@@ -1787,17 +1920,17 @@ class StockOpnameService
 
         $groupedPayloads = [];
         $errors = [];
-        $rowNum = 1;
 
-        while (($cols = fgetcsv($handle)) !== false) {
-            $rowNum++;
-            if ($cols === [null] || $cols === []) {
+        foreach (array_slice($rawRows, 1) as $offset => $cols) {
+            $rowNum = $offset + 2;
+            if (! is_array($cols) || $cols === [null] || $cols === []) {
                 continue;
             }
 
             $sku = strtoupper(trim((string) ($cols[$skuIdx] ?? '')));
-            $rawQty = trim((string) ($cols[$qtyIdx] ?? ''));
-            if ($sku === '' || $rawQty === '') {
+            $rawQtyVal = $cols[$qtyIdx] ?? null;
+            $rawQtyStr = trim((string) ($rawQtyVal ?? ''));
+            if ($sku === '' || $rawQtyStr === '') {
                 continue;
             }
 
@@ -1808,27 +1941,28 @@ class StockOpnameService
                 continue;
             }
 
-            if (! is_numeric($rawQty) || (float) $rawQty < 0) {
+            $parsedQty = ProductImportSchema::parseNumeric($rawQtyVal);
+            if ($parsedQty === null || $parsedQty === 'invalid' || (float) $parsedQty < 0) {
                 $errors[] = "Baris {$rowNum}: Jumlah hitung SKU \"{$sku}\" harus angka >= 0.";
 
                 continue;
             }
 
-            $qty = round((float) $rawQty, 4);
+            $qty = round((float) $parsedQty, 4);
             $note = ($notesIdx !== false && isset($cols[$notesIdx])) ? trim((string) $cols[$notesIdx]) : null;
             $itemId = (int) $dbItem->id;
 
             if ($dbItem->is_batch_tracked) {
-                $rawExp = $expIdx !== false ? trim((string) ($cols[$expIdx] ?? '')) : '';
-                if ($rawExp === '') {
+                $rawExpVal = $expIdx !== false ? ($cols[$expIdx] ?? null) : null;
+                if ($rawExpVal === null || trim((string) $rawExpVal) === '') {
                     $errors[] = "Baris {$rowNum}: SKU \"{$sku}\" melacak kedaluwarsa, Tanggal Expired (YYYY-MM-DD) wajib diisi.";
 
                     continue;
                 }
-                try {
-                    $expDate = Carbon::parse($rawExp)->toDateString();
-                } catch (\Throwable) {
-                    $errors[] = "Baris {$rowNum}: Format tanggal expired \"{$rawExp}\" tidak valid.";
+
+                $expDate = ProductImportSchema::parseDate($rawExpVal);
+                if ($expDate === null || $expDate === 'invalid') {
+                    $errors[] = "Baris {$rowNum}: Format tanggal expired \"".trim((string) $rawExpVal).'" tidak valid.';
 
                     continue;
                 }
@@ -1845,30 +1979,28 @@ class StockOpnameService
                     ];
                 }
                 $groupedPayloads[$itemId]['batches'][] = [
-                    'batch_number' => $batchNum,
+                    'batch_number' => $batchNum !== '' ? $batchNum : null,
                     'expiry_date' => $expDate,
                     'counted_quantity' => $qty,
                     'expired_action' => $action,
-                    'notes' => $note,
+                    'notes' => $note !== '' ? $note : null,
                 ];
             } else {
                 $groupedPayloads[$itemId] = [
                     'id' => $itemId,
                     'unit_id' => (int) $dbItem->unit_id,
                     'counted_unit_quantity' => $qty,
-                    'notes' => $note,
+                    'notes' => $note !== '' ? $note : null,
                 ];
             }
         }
-
-        fclose($handle);
 
         if ($errors !== []) {
             throw ValidationException::withMessages(['file' => implode(' ', array_slice($errors, 0, 5))]);
         }
 
         if ($groupedPayloads === []) {
-            throw ValidationException::withMessages(['file' => 'Tidak ada baris jumlah hitung yang terisi di file CSV.']);
+            throw ValidationException::withMessages(['file' => 'Tidak ada baris jumlah hitung yang terisi di file lembar kerja.']);
         }
 
         $result = $this->saveCounts((int) $opname->id, array_values($groupedPayloads));

@@ -38,6 +38,8 @@ class SalesTransactionResource extends JsonResource
             'branch' => $this->whenLoaded('branch', fn () => $this->branch ? [
                 'id' => (int) $this->branch->id,
                 'name' => (string) $this->branch->name,
+                'address' => $this->branch->address ?? null,
+                'phone' => $this->branch->phone ?? null,
             ] : null),
             'warehouse_id' => (int) $this->warehouse_id,
             'warehouse' => $this->whenLoaded('warehouse', fn () => $this->warehouse ? [
@@ -116,6 +118,7 @@ class SalesTransactionResource extends JsonResource
                 'notes' => $item->notes,
                 'course_number' => (int) ($item->course_number ?? 1),
                 'is_held_for_kitchen' => (bool) ($item->is_held_for_kitchen ?? false),
+                'send_to_kitchen' => (bool) ($item->send_to_kitchen ?? true),
                 'sent_to_kitchen_qty' => (float) ($item->sent_to_kitchen_qty ?? 0),
                 'modifiers' => $item->relationLoaded('modifiers')
                     ? $item->modifiers->map(fn ($mod) => [

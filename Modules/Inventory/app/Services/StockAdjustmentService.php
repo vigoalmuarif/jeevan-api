@@ -458,6 +458,189 @@ class StockAdjustmentService
         });
     }
 
+    /**
+     * Terbitkan dokumen Penyesuaian Stok bertipe Saldo Awal (`opening_stock`) dari hasil Import Produk Excel.
+     * Queue-safe: tidak bergantung pada sesi HTTP `auth()` dan mematuhi DEC-07 (pengurutan deterministik).
+     *
+     * @param  list<array{
+     *     product_variant_id: int,
+     *     unit_id: int,
+     *     unit_quantity: float,
+     *     conversion_rate: float,
+     *     unit_cost: float,
+     *     batch_number?: ?string,
+     *     expiry_date?: ?string,
+     *     notes?: ?string
+     * }>  $items
+     * @return array{id: int, document_number: string, warehouse_id: int, warehouse_code: ?string, warehouse_name: string, status: string, items_count: int}
+     */
+    public function createOpeningStockFromImport(
+        int $merchantId,
+        int $warehouseId,
+        string $adjustmentDate,
+        array $items,
+        ?int $actorUserId = null,
+        ?string $notes = null,
+        bool $autoPost = false,
+    ): array {
+        if ($items === []) {
+            throw ValidationException::withMessages(['items' => 'Item saldo awal tidak boleh kosong.']);
+        }
+
+        return DB::transaction(function () use ($merchantId, $warehouseId, $adjustmentDate, $items, $actorUserId, $notes, $autoPost): array {
+            $hasWarehouseCode = $this->columnExists('warehouses', 'code');
+            $warehouseCols = $hasWarehouseCode ? ['id', 'name', 'code'] : ['id', 'name'];
+            $warehouse = DB::table('warehouses')
+                ->where('id', $warehouseId)
+                ->where('merchant_id', $merchantId)
+                ->where('is_active', true)
+                ->whereNull('deleted_at')
+                ->first($warehouseCols);
+
+            if (! $warehouse) {
+                throw ValidationException::withMessages([
+                    'warehouse_id' => 'Lokasi stok/gudang tidak aktif atau bukan milik merchant ini.',
+                ]);
+            }
+
+            // DEC-07: Urutkan item secara deterministik (product_variant_id ASC) untuk mencegah deadlock row lock
+            usort(
+                $items,
+                static fn (array $a, array $b): int => ((int) $a['product_variant_id']) <=> ((int) $b['product_variant_id'])
+            );
+
+            $attrs = [
+                'merchant_id' => $merchantId,
+                'document_number' => $this->documentNumberService->nextStockAdjustmentNumber(),
+                'warehouse_id' => $warehouseId,
+                'adjustment_date' => $adjustmentDate,
+                'reason' => 'opening_stock',
+                'status' => 'draft',
+                'notes' => $notes,
+                'created_by' => $actorUserId,
+                'updated_by' => $actorUserId,
+            ];
+
+            if ($this->columnExists('stock_adjustments', 'adjustment_mode')) {
+                $attrs['adjustment_mode'] = 'delta';
+            }
+
+            $adjustment = $this->model->newQuery()->create($attrs);
+
+            $hasItemMeta = $this->columnExists('stock_adjustment_items', 'batch_number');
+            $now = now();
+            $rows = [];
+
+            foreach ($items as $item) {
+                $unitQty = round((float) $item['unit_quantity'], 4, PHP_ROUND_HALF_UP);
+                $convRate = round((float) ($item['conversion_rate'] ?? 1), 6, PHP_ROUND_HALF_UP);
+                if ($convRate <= 0) {
+                    $convRate = 1.0;
+                }
+                $baseQty = round($unitQty * $convRate, 4, PHP_ROUND_HALF_UP);
+                $unitCost = round(max(0.0, (float) ($item['unit_cost'] ?? 0)), 4, PHP_ROUND_HALF_UP);
+
+                $row = [
+                    'merchant_id' => $merchantId,
+                    'stock_adjustment_id' => $adjustment->id,
+                    'product_variant_id' => (int) $item['product_variant_id'],
+                    'unit_id' => (int) $item['unit_id'],
+                    'unit_quantity' => $unitQty,
+                    'conversion_rate' => $convRate,
+                    'base_quantity' => $baseQty,
+                    'unit_cost' => $unitCost,
+                    'notes' => $item['notes'] ?? null,
+                    'created_at' => $now,
+                    'updated_at' => $now,
+                ];
+
+                if ($hasItemMeta) {
+                    $row['system_quantity'] = null;
+                    $row['counted_quantity'] = null;
+                    $row['batch_number'] = $item['batch_number'] ?? null;
+                    $row['expiry_date'] = $item['expiry_date'] ?? null;
+                }
+
+                $rows[] = $row;
+            }
+
+            foreach (array_chunk($rows, 500) as $chunk) {
+                DB::table('stock_adjustment_items')->insert($chunk);
+            }
+
+            if ($autoPost) {
+                $persistedItems = DB::table('stock_adjustment_items')
+                    ->where('merchant_id', $merchantId)
+                    ->where('stock_adjustment_id', $adjustment->id)
+                    ->orderBy('product_variant_id', 'asc')
+                    ->orderBy('id', 'asc')
+                    ->get();
+
+                $hasBatchTables = $this->hasBatchTables();
+                $mutatedAt = $this->resolveEffectiveMutatedAt($adjustmentDate);
+
+                foreach ($persistedItems as $persisted) {
+                    $conversionRate = (float) $persisted->conversion_rate;
+                    $baseQty = round((float) $persisted->base_quantity, 4, PHP_ROUND_HALF_UP);
+                    $baseUnitCost = $persisted->unit_cost === null
+                        ? null
+                        : ((float) $persisted->unit_cost / ($conversionRate > 0 ? $conversionRate : 1.0));
+
+                    $mutation = $this->stockService->recordMutation(
+                        warehouseId: $warehouseId,
+                        productVariantId: (int) $persisted->product_variant_id,
+                        baseQuantity: $baseQty,
+                        mutationType: 'opening_stock',
+                        incomingUnitCost: $baseUnitCost,
+                        referenceType: 'stock_adjustment',
+                        referenceId: (int) $adjustment->id,
+                        referenceNumber: (string) $adjustment->document_number,
+                        notes: $persisted->notes ?: $notes,
+                        mutatedAt: $mutatedAt,
+                    );
+
+                    if ($baseQty > 0 && $hasBatchTables && $hasItemMeta) {
+                        $batchNumber = trim((string) ($persisted->batch_number ?? ''));
+                        $expiryDate = $persisted->expiry_date
+                            ? Carbon::parse((string) $persisted->expiry_date)->toDateString()
+                            : null;
+
+                        if ($batchNumber !== '' || $expiryDate !== null) {
+                            app(StockBatchService::class)->addBatch(
+                                warehouseId: $warehouseId,
+                                productVariantId: (int) $persisted->product_variant_id,
+                                batchNumber: $batchNumber !== '' ? $batchNumber : (string) $adjustment->document_number,
+                                expiryDate: $expiryDate,
+                                baseQuantity: $baseQty,
+                                unitCost: (float) $mutation->unit_cost,
+                                sourceType: 'stock_adjustment',
+                                sourceId: (int) $adjustment->id,
+                                notes: $persisted->notes ?: $notes,
+                                stockMutationId: (int) $mutation->id,
+                            );
+                        }
+                    }
+                }
+
+                $adjustment->status = 'posted';
+                $adjustment->posted_at = now();
+                $adjustment->posted_by = $actorUserId;
+                $adjustment->updated_by = $actorUserId;
+                $adjustment->save();
+            }
+
+            return [
+                'id' => (int) $adjustment->id,
+                'document_number' => (string) $adjustment->document_number,
+                'warehouse_id' => $warehouseId,
+                'warehouse_code' => $hasWarehouseCode ? ($warehouse->code ?? null) : null,
+                'warehouse_name' => (string) $warehouse->name,
+                'status' => (string) $adjustment->status,
+                'items_count' => count($rows),
+            ];
+        });
+    }
+
     public function update(int $id, array $data): array
     {
         $merchantId = $this->requireMerchant();

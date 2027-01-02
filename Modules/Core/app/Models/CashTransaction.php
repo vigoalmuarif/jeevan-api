@@ -36,6 +36,11 @@ class CashTransaction extends BaseModel
         return $this->belongsTo(CashBankAccount::class, 'cash_bank_account_id');
     }
 
+    public function cashCategory(): BelongsTo
+    {
+        return $this->belongsTo(CashCategory::class, 'cash_category_id');
+    }
+
     public function counterpartyAccount(): BelongsTo
     {
         return $this->belongsTo(CashBankAccount::class, 'counterparty_account_id');

@@ -7,8 +7,8 @@ namespace Modules\Sales\Services\Pricing;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Sales\Enums\PromotionStackingMode;
 use Modules\Sales\Enums\PromotionTriggerMode;
 use Modules\Sales\Enums\PromotionType;
@@ -46,7 +46,7 @@ class PromotionRuleEvaluator
         array $productIds,
         ?Carbon $evaluatedAt = null,
     ): array {
-        if (! Schema::hasTable('promotions')) {
+        if (! SchemaCache::hasTable('promotions')) {
             return [
                 'line_promotions' => collect(),
                 'order_promotions' => collect(),
@@ -85,7 +85,7 @@ class PromotionRuleEvaluator
             ->map(fn ($id) => (int) $id)
             ->all();
 
-        if ($customerId !== null && ! empty($perCustomerPromoIds) && Schema::hasTable('sales_transaction_discounts')) {
+        if ($customerId !== null && ! empty($perCustomerPromoIds) && SchemaCache::hasTable('sales_transaction_discounts')) {
             $customerUsageByPromo = DB::table('sales_transaction_discounts')
                 ->join('sales_transactions', 'sales_transactions.id', '=', 'sales_transaction_discounts.sales_transaction_id')
                 ->where('sales_transaction_discounts.merchant_id', $merchantId)
@@ -148,7 +148,7 @@ class PromotionRuleEvaluator
         $cleanProductIds = array_values(array_unique(array_filter(array_map('intval', $productIds), fn (int $id) => $id > 0)));
 
         if (! empty($cleanProductIds)) {
-            if (Schema::hasTable('product_categories')) {
+            if (SchemaCache::hasTable('product_categories')) {
                 $catRows = DB::table('product_categories')
                     ->whereIn('product_id', $cleanProductIds)
                     ->get(['product_id', 'category_id']);
@@ -157,7 +157,7 @@ class PromotionRuleEvaluator
                 }
             }
 
-            if (Schema::hasTable('products') && Schema::hasColumn('products', 'brand_id')) {
+            if (SchemaCache::hasTable('products') && SchemaCache::hasColumn('products', 'brand_id')) {
                 $brandRows = DB::table('products')
                     ->where('merchant_id', $merchantId)
                     ->whereIn('id', $cleanProductIds)
@@ -1060,7 +1060,7 @@ class PromotionRuleEvaluator
             return (string) $merchant->timezone;
         }
 
-        if (Schema::hasTable('merchants') && Schema::hasColumn('merchants', 'timezone')) {
+        if (SchemaCache::hasTable('merchants') && SchemaCache::hasColumn('merchants', 'timezone')) {
             $tz = DB::table('merchants')->where('id', $merchantId)->value('timezone');
             if (is_string($tz) && trim($tz) !== '') {
                 return trim($tz);

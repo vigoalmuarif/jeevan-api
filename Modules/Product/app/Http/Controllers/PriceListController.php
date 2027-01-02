@@ -6,19 +6,83 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Modules\Core\Abstracts\BaseController;
 use Modules\Product\Http\Requests\BulkUpsertPriceListItemsRequest;
+use Modules\Product\Http\Requests\ImportBulkPriceRequest;
 use Modules\Product\Http\Requests\StorePriceListRequest;
 use Modules\Product\Http\Requests\UpdatePriceListRequest;
+use Modules\Product\Services\BulkPriceImportExportService;
 use Modules\Product\Services\PriceListService;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class PriceListController extends BaseController
 {
-    public function __construct(protected PriceListService $service) {}
+    public function __construct(
+        protected PriceListService $service,
+        protected BulkPriceImportExportService $importExportService,
+    ) {}
 
-    public function index(): JsonResponse { return $this->success($this->service->all()); }
-    public function store(StorePriceListRequest $request): JsonResponse { return $this->created($this->service->create($request->validated()), 'Daftar harga berhasil dibuat.'); }
-    public function show(int $priceList): JsonResponse { return $this->success($this->service->find($priceList)); }
-    public function update(UpdatePriceListRequest $request, int $priceList): JsonResponse { return $this->success($this->service->update($priceList, $request->validated()), 'Daftar harga berhasil diperbarui.'); }
-    public function destroy(int $priceList): JsonResponse { $this->service->deactivate($priceList); return $this->noContent(); }
+    public function importTemplate(): BinaryFileResponse
+    {
+        return $this->importExportService->downloadTemplate();
+    }
+
+    public function exportExcel(Request $request): BinaryFileResponse
+    {
+        $priceListId = $request->filled('price_list_id')
+            ? (int) $request->query('price_list_id')
+            : null;
+
+        return $this->importExportService->exportExisting($priceListId);
+    }
+
+    public function importPreview(ImportBulkPriceRequest $request): JsonResponse
+    {
+        $result = $this->importExportService->preview(
+            file: $request->file('file'),
+            options: $request->validated(),
+        );
+
+        return $this->success(
+            $result,
+            $result['valid'] ? 'Validasi update harga berhasil tanpa error.' : 'Ditemukan kesalahan validasi pada file Excel.',
+        );
+    }
+
+    public function importCommit(ImportBulkPriceRequest $request): JsonResponse
+    {
+        $result = $this->importExportService->import(
+            file: $request->file('file'),
+            options: $request->validated(),
+        );
+
+        return $this->created($result, 'Update harga massal berhasil disimpan.');
+    }
+
+    public function index(): JsonResponse
+    {
+        return $this->success($this->service->all());
+    }
+
+    public function store(StorePriceListRequest $request): JsonResponse
+    {
+        return $this->created($this->service->create($request->validated()), 'Daftar harga berhasil dibuat.');
+    }
+
+    public function show(int $priceList): JsonResponse
+    {
+        return $this->success($this->service->find($priceList));
+    }
+
+    public function update(UpdatePriceListRequest $request, int $priceList): JsonResponse
+    {
+        return $this->success($this->service->update($priceList, $request->validated()), 'Daftar harga berhasil diperbarui.');
+    }
+
+    public function destroy(int $priceList): JsonResponse
+    {
+        $this->service->deactivate($priceList);
+
+        return $this->noContent();
+    }
 
     public function items(Request $request, int $priceList): JsonResponse
     {

@@ -10,9 +10,9 @@ use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Core\Models\PaymentMethod;
 use Modules\Inventory\Enums\MutationType;
 use Modules\Inventory\Services\StockService;
@@ -64,7 +64,7 @@ class SalesTransactionService
             'cashierShift:id,shift_number',
             'payments',
         ];
-        if (Schema::hasTable('pos_devices') && Schema::hasColumn('sales_transactions', 'pos_device_id')) {
+        if (SchemaCache::hasTable('pos_devices') && SchemaCache::hasColumn('sales_transactions', 'pos_device_id')) {
             $relations[] = 'posDevice:id,code,name';
         }
 
@@ -91,11 +91,11 @@ class SalesTransactionService
             $query->where('cashier_shift_id', (int) $filters['cashier_shift_id']);
         }
 
-        if (! empty($filters['order_type']) && Schema::hasColumn('sales_transactions', 'order_type')) {
+        if (! empty($filters['order_type']) && SchemaCache::hasColumn('sales_transactions', 'order_type')) {
             $query->where('order_type', (string) $filters['order_type']);
         }
 
-        if (! empty($filters['sales_channel']) && Schema::hasColumn('sales_transactions', 'sales_channel')) {
+        if (! empty($filters['sales_channel']) && SchemaCache::hasColumn('sales_transactions', 'sales_channel')) {
             $query->where('sales_channel', trim((string) $filters['sales_channel']));
         }
 
@@ -106,9 +106,9 @@ class SalesTransactionService
 
         if (! empty($filters['search'])) {
             $search = trim((string) $filters['search']);
-            $hasQueueCol = Schema::hasColumn('sales_transactions', 'queue_number');
-            $hasChannelCol = Schema::hasColumn('sales_transactions', 'sales_channel');
-            $hasRefCol = Schema::hasColumn('sales_transactions', 'channel_order_ref');
+            $hasQueueCol = SchemaCache::hasColumn('sales_transactions', 'queue_number');
+            $hasChannelCol = SchemaCache::hasColumn('sales_transactions', 'sales_channel');
+            $hasRefCol = SchemaCache::hasColumn('sales_transactions', 'channel_order_ref');
             $query->where(function ($q) use ($search, $hasQueueCol, $hasChannelCol, $hasRefCol) {
                 $q->where('transaction_number', 'like', "%{$search}%")
                     ->orWhere('hold_label', 'like', "%{$search}%")
@@ -182,10 +182,10 @@ class SalesTransactionService
         if (! empty($filters['cashier_shift_id'])) {
             $query->where('cashier_shift_id', (int) $filters['cashier_shift_id']);
         }
-        if (! empty($filters['order_type']) && Schema::hasColumn('sales_transactions', 'order_type')) {
+        if (! empty($filters['order_type']) && SchemaCache::hasColumn('sales_transactions', 'order_type')) {
             $query->where('order_type', (string) $filters['order_type']);
         }
-        if (! empty($filters['sales_channel']) && Schema::hasColumn('sales_transactions', 'sales_channel')) {
+        if (! empty($filters['sales_channel']) && SchemaCache::hasColumn('sales_transactions', 'sales_channel')) {
             $query->where('sales_channel', trim((string) $filters['sales_channel']));
         }
         if (! empty($filters['payment_method'])) {
@@ -194,9 +194,9 @@ class SalesTransactionService
         }
         if (! empty($filters['search'])) {
             $search = trim((string) $filters['search']);
-            $hasQueueCol = Schema::hasColumn('sales_transactions', 'queue_number');
-            $hasChannelCol = Schema::hasColumn('sales_transactions', 'sales_channel');
-            $hasRefCol = Schema::hasColumn('sales_transactions', 'channel_order_ref');
+            $hasQueueCol = SchemaCache::hasColumn('sales_transactions', 'queue_number');
+            $hasChannelCol = SchemaCache::hasColumn('sales_transactions', 'sales_channel');
+            $hasRefCol = SchemaCache::hasColumn('sales_transactions', 'channel_order_ref');
             $query->where(function ($q) use ($search, $hasQueueCol, $hasChannelCol, $hasRefCol) {
                 $q->where('transaction_number', 'like', "%{$search}%")
                     ->orWhere('hold_label', 'like', "%{$search}%")
@@ -257,11 +257,11 @@ class SalesTransactionService
         $merchantId = MerchantContext::id();
         abort_unless($merchantId, 403, 'Merchant context is required.');
 
-        if (! Schema::hasColumn('sales_transactions', 'order_type')) {
+        if (! SchemaCache::hasColumn('sales_transactions', 'order_type')) {
             return [];
         }
 
-        $hasSalesChannel = Schema::hasColumn('sales_transactions', 'sales_channel');
+        $hasSalesChannel = SchemaCache::hasColumn('sales_transactions', 'sales_channel');
         $query = DB::table('sales_transactions')
             ->where('merchant_id', $merchantId)
             ->whereNull('deleted_at')
@@ -322,13 +322,13 @@ class SalesTransactionService
             'creator:id,name',
             'items',
         ];
-        if (Schema::hasTable('sales_transaction_item_modifiers')) {
+        if (SchemaCache::hasTable('sales_transaction_item_modifiers')) {
             $relations[] = 'items.modifiers';
         }
-        if (Schema::hasTable('sales_transaction_item_components')) {
+        if (SchemaCache::hasTable('sales_transaction_item_components')) {
             $relations[] = 'items.components';
         }
-        if (Schema::hasTable('dining_tables')) {
+        if (SchemaCache::hasTable('dining_tables')) {
             $relations[] = 'diningTable:id,code,name';
         }
 
@@ -359,17 +359,17 @@ class SalesTransactionService
             'items',
             'payments',
         ];
-        if (Schema::hasTable('sales_transaction_item_modifiers')) {
+        if (SchemaCache::hasTable('sales_transaction_item_modifiers')) {
             $relations[] = 'items.modifiers';
         }
-        if (Schema::hasTable('sales_transaction_item_components')) {
+        if (SchemaCache::hasTable('sales_transaction_item_components')) {
             $relations[] = 'items.components';
         }
-        if (Schema::hasTable('dining_tables')) {
+        if (SchemaCache::hasTable('dining_tables')) {
             $relations[] = 'diningTable:id,code,name';
         }
-        if (Schema::hasTable('sales_transaction_discounts')) {
-            $relations[] = Schema::hasTable('reason_codes')
+        if (SchemaCache::hasTable('sales_transaction_discounts')) {
+            $relations[] = SchemaCache::hasTable('reason_codes')
                 ? 'appliedDiscounts.reasonCode:id,code,name'
                 : 'appliedDiscounts';
             $relations[] = 'appliedDiscounts.authorizer:id,name';
@@ -450,7 +450,7 @@ class SalesTransactionService
                 if (
                     $orderType === SalesOrderType::DineIn
                     && ! empty($data['dining_table_id'])
-                    && Schema::hasTable('dining_tables')
+                    && SchemaCache::hasTable('dining_tables')
                 ) {
                     $candidateTableId = (int) $data['dining_table_id'];
                     $validTable = DB::table('dining_tables')
@@ -474,7 +474,7 @@ class SalesTransactionService
                     : 0.0;
 
                 $priceListId = ! empty($data['price_list_id']) ? (int) $data['price_list_id'] : null;
-                if ($priceListId !== null && Schema::hasTable('price_lists')) {
+                if ($priceListId !== null && SchemaCache::hasTable('price_lists')) {
                     $plValid = DB::table('price_lists')
                         ->where('id', $priceListId)
                         ->where('merchant_id', $merchantId)
@@ -536,7 +536,7 @@ class SalesTransactionService
                 $transactionNumber = $this->numberService->nextTransactionNumber();
                 $now = now();
 
-                $hasFnbColumns = Schema::hasColumn('sales_transactions', 'order_type');
+                $hasFnbColumns = SchemaCache::hasColumn('sales_transactions', 'order_type');
                 $queueNumber = null;
                 if ($hasFnbColumns && ($orderType->isFnb() || ! empty($branchPosConfig['capabilities']['order_type']))) {
                     $queueNumber = $this->numberService->nextQueueNumber($branchId);
@@ -572,20 +572,20 @@ class SalesTransactionService
                     $txPayload['queue_number'] = $queueNumber;
                     $txPayload['service_charge_rate'] = $computed['service_charge_rate'];
                     $txPayload['service_charge_amount'] = $computed['service_charge_amount'];
-                    if (Schema::hasColumn('sales_transactions', 'dining_table_id')) {
+                    if (SchemaCache::hasColumn('sales_transactions', 'dining_table_id')) {
                         $txPayload['dining_table_id'] = $diningTableId;
                         $txPayload['guest_count'] = $guestCount;
                     }
-                    if (Schema::hasColumn('sales_transactions', 'price_list_id')) {
+                    if (SchemaCache::hasColumn('sales_transactions', 'price_list_id')) {
                         $txPayload['price_list_id'] = $priceListId;
                         $txPayload['sales_channel'] = $salesChannel;
-                        if (Schema::hasColumn('sales_transactions', 'channel_order_ref')) {
+                        if (SchemaCache::hasColumn('sales_transactions', 'channel_order_ref')) {
                             $txPayload['channel_order_ref'] = $channelOrderRef;
                         }
                     }
                 }
 
-                if (Schema::hasColumn('sales_transactions', 'pos_device_id')) {
+                if (SchemaCache::hasColumn('sales_transactions', 'pos_device_id')) {
                     $txPayload['pos_device_id'] = PosDeviceContext::id()
                         ?? ($shift && isset($shift->pos_device_id) ? (int) $shift->pos_device_id : null);
                 }
@@ -631,7 +631,7 @@ class SalesTransactionService
 
                     // Pay-First Dine-in dengan Meja: tandai meja 'occupied' (Terisi - Lunas, active_transaction_id tetap null)
                     // agar tamu bisa Pindah Meja (sinkron KDS) atau Pesan Tambahan di meja yang sama.
-                    if ($diningTableId !== null && Schema::hasTable('dining_tables')) {
+                    if ($diningTableId !== null && SchemaCache::hasTable('dining_tables')) {
                         DB::table('dining_tables')
                             ->where('id', $diningTableId)
                             ->where('merchant_id', $merchantId)
@@ -644,9 +644,63 @@ class SalesTransactionService
                     }
                 }
 
-                $loaded = $this->loadFullRelations($transaction);
-                if ($targetStatus === SalesTransactionStatus::Completed && $orderType->isFnb()) {
-                    app(KitchenDisplayService::class)->dispatchForTransaction($loaded, incremental: true);
+                if ($shift !== null) {
+                    $transaction->setRelation('cashierShift', $shift);
+                }
+                if ($actingUser instanceof User) {
+                    $transaction->setRelation('creator', $actingUser);
+                }
+                if ($customerId === null) {
+                    $transaction->setRelation('customer', null);
+                }
+                if ($diningTableId === null) {
+                    $transaction->setRelation('diningTable', null);
+                }
+                $transaction->setRelation('voider', null);
+
+                $hasAppliedDiscounts = ! empty($computed['applied_discounts']);
+                if (! $hasAppliedDiscounts) {
+                    $transaction->setRelation('appliedDiscounts', collect());
+                }
+
+                $hasLineModifiers = false;
+                $hasLineComponents = false;
+                foreach ($computed['lines'] as $cl) {
+                    if (! empty($cl['modifiers'])) {
+                        $hasLineModifiers = true;
+                    }
+                    if (! empty($cl['bundle_components'])) {
+                        $hasLineComponents = true;
+                    }
+                }
+
+                $loaded = $this->loadFullRelations(
+                    transaction: $transaction,
+                    loadModifiers: $hasLineModifiers,
+                    loadComponents: $hasLineComponents,
+                    loadAppliedDiscounts: $hasAppliedDiscounts,
+                );
+                if (! $hasLineModifiers || ! $hasLineComponents) {
+                    foreach ($loaded->items as $loadedItem) {
+                        if (! $hasLineModifiers) {
+                            $loadedItem->setRelation('modifiers', collect());
+                        }
+                        if (! $hasLineComponents) {
+                            $loadedItem->setRelation('components', collect());
+                        }
+                    }
+                }
+                if (
+                    $targetStatus === SalesTransactionStatus::Completed
+                    && $orderType->isFnb()
+                    && ! empty($branchPosConfig['capabilities']['kitchen_display'])
+                ) {
+                    app(KitchenDisplayService::class)->dispatchForTransaction(
+                        transaction: $loaded,
+                        incremental: false,
+                        bypassEntitlementCheck: true,
+                        returnFormatted: false,
+                    );
                 }
 
                 return $loaded;
@@ -727,7 +781,7 @@ class SalesTransactionService
                 customerId: $customerId,
             );
 
-            if (Schema::hasTable('sales_transaction_discounts')) {
+            if (SchemaCache::hasTable('sales_transaction_discounts')) {
                 SalesTransactionDiscount::query()
                     ->where('merchant_id', $merchantId)
                     ->where('sales_transaction_id', $transaction->id)
@@ -771,14 +825,14 @@ class SalesTransactionService
                 'updated_by' => $userId,
             ];
 
-            if (Schema::hasColumn('sales_transactions', 'order_type')) {
+            if (SchemaCache::hasColumn('sales_transactions', 'order_type')) {
                 $updatePayload['order_type'] = $orderType->value;
                 $updatePayload['service_charge_rate'] = $computed['service_charge_rate'];
                 $updatePayload['service_charge_amount'] = $computed['service_charge_amount'];
-                if (Schema::hasColumn('sales_transactions', 'price_list_id')) {
+                if (SchemaCache::hasColumn('sales_transactions', 'price_list_id')) {
                     $updatePayload['price_list_id'] = $priceListId;
                 }
-                if (Schema::hasColumn('sales_transactions', 'dining_table_id')) {
+                if (SchemaCache::hasColumn('sales_transactions', 'dining_table_id')) {
                     if (array_key_exists('dining_table_id', $data)) {
                         $updatePayload['dining_table_id'] = ! empty($data['dining_table_id']) ? (int) $data['dining_table_id'] : null;
                     }
@@ -822,10 +876,10 @@ class SalesTransactionService
                 }
 
                 $itemRelations = ['items'];
-                if (Schema::hasTable('sales_transaction_item_modifiers')) {
+                if (SchemaCache::hasTable('sales_transaction_item_modifiers')) {
                     $itemRelations[] = 'items.modifiers';
                 }
-                if (Schema::hasTable('sales_transaction_item_components')) {
+                if (SchemaCache::hasTable('sales_transaction_item_components')) {
                     $itemRelations[] = 'items.components';
                 }
 
@@ -858,6 +912,7 @@ class SalesTransactionService
                         'discount_type' => $item->discount_type->value,
                         'discount_value' => (float) $item->discount_value,
                         'notes' => $item->notes,
+                        'send_to_kitchen' => (bool) ($item->send_to_kitchen ?? true),
                         'modifiers' => $item->relationLoaded('modifiers')
                             ? $item->modifiers
                                 ->filter(fn ($m) => $m->modifier_option_id !== null)
@@ -918,7 +973,7 @@ class SalesTransactionService
 
                 $now = now();
 
-                if (Schema::hasTable('sales_transaction_discounts')) {
+                if (SchemaCache::hasTable('sales_transaction_discounts')) {
                     SalesTransactionDiscount::query()
                         ->where('merchant_id', $merchantId)
                         ->where('sales_transaction_id', $transaction->id)
@@ -978,7 +1033,7 @@ class SalesTransactionService
                     'updated_by' => $userId,
                 ];
 
-                if (Schema::hasColumn('sales_transactions', 'pos_device_id')) {
+                if (SchemaCache::hasColumn('sales_transactions', 'pos_device_id')) {
                     $resolvedDeviceId = PosDeviceContext::id()
                         ?? ($shift->pos_device_id ?? $transaction->pos_device_id);
                     if ($resolvedDeviceId !== null) {
@@ -986,11 +1041,11 @@ class SalesTransactionService
                     }
                 }
 
-                if (Schema::hasColumn('sales_transactions', 'order_type')) {
+                if (SchemaCache::hasColumn('sales_transactions', 'order_type')) {
                     $updatePayload['order_type'] = $orderType->value;
                     $updatePayload['service_charge_rate'] = $computed['service_charge_rate'];
                     $updatePayload['service_charge_amount'] = $computed['service_charge_amount'];
-                    if (Schema::hasColumn('sales_transactions', 'price_list_id')) {
+                    if (SchemaCache::hasColumn('sales_transactions', 'price_list_id')) {
                         $updatePayload['price_list_id'] = $priceListId;
                     }
                     if ($transaction->queue_number === null && ($orderType->isFnb() || ! empty($branchPosConfig['capabilities']['order_type']))) {
@@ -1007,7 +1062,7 @@ class SalesTransactionService
                 }
 
                 // Bebaskan meja secara otomatis jika transaksi ini adalah Open Bill milik suatu meja.
-                if (Schema::hasTable('dining_tables')) {
+                if (SchemaCache::hasTable('dining_tables')) {
                     $nextTableStatus = ! empty($branchPosConfig['auto_cleaning_after_payment']) ? 'cleaning' : 'available';
                     DB::table('dining_tables')
                         ->where('merchant_id', $merchantId)
@@ -1021,7 +1076,7 @@ class SalesTransactionService
                 }
 
                 $loaded = $this->loadFullRelations($transaction);
-                if ($orderType->isFnb()) {
+                if ($orderType->isFnb() && ! empty($branchPosConfig['capabilities']['kitchen_display'])) {
                     app(KitchenDisplayService::class)->dispatchForTransaction($loaded, incremental: true);
                 }
 
@@ -1063,7 +1118,7 @@ class SalesTransactionService
                 ]);
             }
 
-            if (Schema::hasTable('dining_tables')) {
+            if (SchemaCache::hasTable('dining_tables')) {
                 DB::table('dining_tables')
                     ->where('merchant_id', $merchantId)
                     ->where('active_transaction_id', $transaction->id)
@@ -1102,7 +1157,7 @@ class SalesTransactionService
                 ]);
             }
 
-            if (Schema::hasTable('sales_returns')) {
+            if (SchemaCache::hasTable('sales_returns')) {
                 $hasActiveReturns = DB::table('sales_returns')
                     ->where('merchant_id', $merchantId)
                     ->where('sales_transaction_id', $transaction->id)
@@ -1338,7 +1393,7 @@ class SalesTransactionService
             ->values()
             ->all();
 
-        if ($requestedMasterIds !== [] && $merchantId !== null && Schema::hasTable('payment_methods')) {
+        if ($requestedMasterIds !== [] && $merchantId !== null && SchemaCache::hasTable('payment_methods')) {
             $masterMethods = PaymentMethod::query()
                 ->where('merchant_id', $merchantId)
                 ->where('is_active', true)
@@ -1388,6 +1443,16 @@ class SalesTransactionService
             $fixedFee = $masterMethod ? round((float) $masterMethod->fixed_fee, 2) : 0.0;
             $feeAmount = $masterMethod ? round(($amount * ($mdrRate / 100)) + $fixedFee, 2) : 0.0;
 
+            $referenceNumber = isset($row['reference_number']) && trim((string) $row['reference_number']) !== ''
+                ? trim((string) $row['reference_number'])
+                : null;
+
+            if ($masterMethod?->requires_reference && $referenceNumber === null) {
+                throw ValidationException::withMessages([
+                    "payments.{$index}.reference_number" => "Nomor referensi wajib diisi untuk metode pembayaran {$masterMethod->name}.",
+                ]);
+            }
+
             $normalized[] = [
                 'payment_method_id' => $masterMethod ? (int) $masterMethod->id : null,
                 'cash_bank_account_id' => $masterMethod?->cash_bank_account_id !== null ? (int) $masterMethod->cash_bank_account_id : null,
@@ -1396,9 +1461,7 @@ class SalesTransactionService
                 'amount' => $amount,
                 'mdr_rate' => $mdrRate,
                 'fee_amount' => $feeAmount,
-                'reference_number' => isset($row['reference_number']) && trim((string) $row['reference_number']) !== ''
-                    ? trim((string) $row['reference_number'])
-                    : null,
+                'reference_number' => $referenceNumber,
             ];
         }
 
@@ -1431,7 +1494,7 @@ class SalesTransactionService
      */
     private function buildSalesPaymentRows(int $merchantId, int $transactionId, array $payments, Carbon $now): array
     {
-        $hasMasterCols = Schema::hasColumn('sales_payments', 'payment_method_id');
+        $hasMasterCols = SchemaCache::hasColumn('sales_payments', 'payment_method_id');
 
         return array_map(function (array $payment) use ($merchantId, $transactionId, $now, $hasMasterCols): array {
             $row = [
@@ -1481,17 +1544,19 @@ class SalesTransactionService
         $lineComponentsList = [];
         $hasAnyModifiers = false;
         $hasAnyComponents = false;
-        $hasModifiersTotalColumn = Schema::hasColumn('sales_transaction_items', 'modifiers_total');
-        $hasOrderDiscountAllocatedColumn = Schema::hasColumn('sales_transaction_items', 'order_discount_allocated');
-        $hasModifiersTable = Schema::hasTable('sales_transaction_item_modifiers');
-        $hasComponentsTable = Schema::hasTable('sales_transaction_item_components');
+        $hasModifiersTotalColumn = SchemaCache::hasColumn('sales_transaction_items', 'modifiers_total');
+        $hasOrderDiscountAllocatedColumn = SchemaCache::hasColumn('sales_transaction_items', 'order_discount_allocated');
+        $hasCourseColumns = SchemaCache::hasColumn('sales_transaction_items', 'course_number');
+        $hasSendToKitchenColumn = SchemaCache::hasColumn('sales_transaction_items', 'send_to_kitchen');
+        $hasModifiersTable = SchemaCache::hasTable('sales_transaction_item_modifiers');
+        $hasComponentsTable = SchemaCache::hasTable('sales_transaction_item_components');
         $hasItemLevelDiscountAudit = collect($appliedDiscounts)->contains(fn (array $d) => ($d['line_index'] ?? null) !== null);
         $now = now();
 
         // Batch-load resep aktif untuk seluruh varian (reguler + komponen paket) & modifier pada transaksi ini (ZERO N+1).
         $activeRecipesByVariant = [];
         $modifierRecipesByOption = [];
-        if ($deductStock && Schema::hasTable('product_recipes') && Schema::hasTable('product_recipe_items')) {
+        if ($deductStock && SchemaCache::hasTable('product_recipes') && SchemaCache::hasTable('product_recipe_items')) {
             $lineVariantIds = [];
             foreach ($lines as $l) {
                 $lineVariantIds[] = (int) $l['product_variant_id'];
@@ -1535,7 +1600,7 @@ class SalesTransactionService
                 }
             }
 
-            if (Schema::hasTable('modifier_option_recipes')) {
+            if (SchemaCache::hasTable('modifier_option_recipes')) {
                 $modOptionIds = [];
                 foreach ($lines as $l) {
                     foreach (($l['modifiers'] ?? []) as $m) {
@@ -1809,9 +1874,12 @@ class SalesTransactionService
             if ($hasOrderDiscountAllocatedColumn) {
                 $itemRow['order_discount_allocated'] = $line['order_discount_allocated'] ?? 0;
             }
-            if (Schema::hasColumn('sales_transaction_items', 'course_number')) {
+            if ($hasCourseColumns) {
                 $itemRow['course_number'] = (int) ($line['course_number'] ?? 1);
                 $itemRow['is_held_for_kitchen'] = (bool) ($line['is_held_for_kitchen'] ?? false);
+            }
+            if ($hasSendToKitchenColumn) {
+                $itemRow['send_to_kitchen'] = (bool) ($line['send_to_kitchen'] ?? true);
             }
 
             $itemRows[] = $itemRow;
@@ -1908,7 +1976,7 @@ class SalesTransactionService
         array $itemIdByLineIndex,
         mixed $now,
     ): void {
-        if (empty($appliedDiscounts) || ! Schema::hasTable('sales_transaction_discounts')) {
+        if (empty($appliedDiscounts) || ! SchemaCache::hasTable('sales_transaction_discounts')) {
             return;
         }
 
@@ -1953,7 +2021,7 @@ class SalesTransactionService
     private function reservePromotionQuotas(int $merchantId, array $promotionIds): void
     {
         $cleanIds = array_values(array_unique(array_filter(array_map('intval', $promotionIds), fn (int $id) => $id > 0)));
-        if (empty($cleanIds) || ! Schema::hasTable('promotions')) {
+        if (empty($cleanIds) || ! SchemaCache::hasTable('promotions')) {
             return;
         }
 
@@ -1981,7 +2049,7 @@ class SalesTransactionService
      */
     private function restorePromotionQuotas(int $merchantId, int $transactionId): void
     {
-        if (! Schema::hasTable('promotions') || ! Schema::hasTable('sales_transaction_discounts')) {
+        if (! SchemaCache::hasTable('promotions') || ! SchemaCache::hasTable('sales_transaction_discounts')) {
             return;
         }
 
@@ -2029,7 +2097,7 @@ class SalesTransactionService
         ?array $appliedVoucher,
         Carbon $now,
     ): void {
-        if ($appliedVoucher === null || ! Schema::hasTable('vouchers')) {
+        if ($appliedVoucher === null || ! SchemaCache::hasTable('vouchers')) {
             return;
         }
 
@@ -2062,7 +2130,7 @@ class SalesTransactionService
                     'voucher_code' => "Pilih pelanggan terlebih dahulu untuk memakai voucher '{$voucher->name}'.",
                 ]);
             }
-            if (Schema::hasTable('voucher_redemptions')) {
+            if (SchemaCache::hasTable('voucher_redemptions')) {
                 $usedByCustomer = DB::table('voucher_redemptions')
                     ->where('merchant_id', $merchantId)
                     ->where('voucher_id', $voucher->id)
@@ -2078,7 +2146,7 @@ class SalesTransactionService
         }
 
         $voucherCodeId = ! empty($appliedVoucher['voucher_code_id']) ? (int) $appliedVoucher['voucher_code_id'] : null;
-        if ($voucherCodeId !== null && Schema::hasTable('voucher_codes')) {
+        if ($voucherCodeId !== null && SchemaCache::hasTable('voucher_codes')) {
             $codeModel = VoucherCode::query()
                 ->where('merchant_id', $merchantId)
                 ->where('voucher_id', $voucher->id)
@@ -2102,7 +2170,7 @@ class SalesTransactionService
 
         $voucher->increment('used_count');
 
-        if (Schema::hasTable('voucher_redemptions')) {
+        if (SchemaCache::hasTable('voucher_redemptions')) {
             $redemption = new VoucherRedemption([
                 'voucher_id' => $voucher->id,
                 'voucher_code_id' => $voucherCodeId,
@@ -2123,7 +2191,7 @@ class SalesTransactionService
      */
     private function restoreVoucherRedemptions(int $merchantId, int $transactionId): void
     {
-        if (! Schema::hasTable('voucher_redemptions') || ! Schema::hasTable('vouchers')) {
+        if (! SchemaCache::hasTable('voucher_redemptions') || ! SchemaCache::hasTable('vouchers')) {
             return;
         }
 
@@ -2156,7 +2224,7 @@ class SalesTransactionService
                 $voucher->decrement('used_count');
             }
 
-            if ($redemption->voucher_code_id !== null && Schema::hasTable('voucher_codes')) {
+            if ($redemption->voucher_code_id !== null && SchemaCache::hasTable('voucher_codes')) {
                 $codeModel = VoucherCode::query()
                     ->where('merchant_id', $merchantId)
                     ->where('id', (int) $redemption->voucher_code_id)
@@ -2175,29 +2243,41 @@ class SalesTransactionService
         }
     }
 
-    private function loadFullRelations(SalesTransaction $transaction): SalesTransaction
-    {
+    private function loadFullRelations(
+        SalesTransaction $transaction,
+        bool $loadModifiers = true,
+        bool $loadComponents = true,
+        bool $loadAppliedDiscounts = true,
+    ): SalesTransaction {
         $relations = [
             'branch:id,name',
             'warehouse:id,name',
-            'cashierShift:id,shift_number,status',
-            'customer:id,code,name,phone',
-            'creator:id,name',
-            'voider:id,name',
             'items',
             'payments',
         ];
-        if (Schema::hasTable('sales_transaction_item_modifiers')) {
+        if (! $transaction->relationLoaded('creator') && $transaction->created_by !== null) {
+            $relations[] = 'creator:id,name';
+        }
+        if (! $transaction->relationLoaded('cashierShift') && $transaction->cashier_shift_id !== null) {
+            $relations[] = 'cashierShift:id,shift_number,status';
+        }
+        if (! $transaction->relationLoaded('customer') && $transaction->customer_id !== null) {
+            $relations[] = 'customer:id,code,name,phone';
+        }
+        if (! $transaction->relationLoaded('voider') && $transaction->voided_by !== null) {
+            $relations[] = 'voider:id,name';
+        }
+        if ($loadModifiers && SchemaCache::hasTable('sales_transaction_item_modifiers')) {
             $relations[] = 'items.modifiers';
         }
-        if (Schema::hasTable('sales_transaction_item_components')) {
+        if ($loadComponents && SchemaCache::hasTable('sales_transaction_item_components')) {
             $relations[] = 'items.components';
         }
-        if (Schema::hasTable('dining_tables')) {
+        if (! $transaction->relationLoaded('diningTable') && $transaction->dining_table_id !== null && SchemaCache::hasTable('dining_tables')) {
             $relations[] = 'diningTable:id,code,name';
         }
-        if (Schema::hasTable('sales_transaction_discounts')) {
-            $relations[] = Schema::hasTable('reason_codes')
+        if ($loadAppliedDiscounts && ! $transaction->relationLoaded('appliedDiscounts') && SchemaCache::hasTable('sales_transaction_discounts')) {
+            $relations[] = SchemaCache::hasTable('reason_codes')
                 ? 'appliedDiscounts.reasonCode:id,code,name'
                 : 'appliedDiscounts';
             $relations[] = 'appliedDiscounts.authorizer:id,name';
@@ -2208,7 +2288,7 @@ class SalesTransactionService
 
     private function assertValidPriceList(int $merchantId, ?int $priceListId): void
     {
-        if ($priceListId === null || ! Schema::hasTable('price_lists')) {
+        if ($priceListId === null || ! SchemaCache::hasTable('price_lists')) {
             return;
         }
 

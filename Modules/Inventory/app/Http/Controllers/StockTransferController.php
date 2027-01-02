@@ -5,12 +5,14 @@ namespace Modules\Inventory\Http\Controllers;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Resources\Json\AnonymousResourceCollection;
+use Illuminate\Http\Response;
 use Modules\Core\Abstracts\BaseController;
 use Modules\Inventory\Http\Requests\CancelStockTransferRequest;
 use Modules\Inventory\Http\Requests\ReceiveStockTransferRequest;
 use Modules\Inventory\Http\Requests\StockTransferIndexRequest;
 use Modules\Inventory\Http\Requests\StoreStockTransferRequest;
 use Modules\Inventory\Http\Requests\UpdateStockTransferRequest;
+use Modules\Inventory\Services\InventoryPdfService;
 use Modules\Inventory\Services\StockTransferService;
 use Modules\Inventory\Transformers\StockTransferListResource;
 use Modules\Inventory\Transformers\StockTransferResource;
@@ -20,6 +22,7 @@ class StockTransferController extends BaseController
 {
     public function __construct(
         protected StockTransferService $stockTransferService,
+        protected InventoryPdfService $pdfService,
     ) {}
 
     public function index(StockTransferIndexRequest $request): AnonymousResourceCollection
@@ -125,5 +128,12 @@ class StockTransferController extends BaseController
         return $this->success(new StockTransferResource(
             $this->stockTransferService->cancel($stockTransfer, $request->validated('reason'))
         ), 'Transfer stok berhasil dibatalkan.');
+    }
+
+    public function pdf(Request $request, int $stockTransfer): Response
+    {
+        [$pdf, $filename] = $this->pdfService->stockTransfer($stockTransfer);
+
+        return $this->pdfService->toResponse($pdf, $filename, $request->boolean('download'));
     }
 }

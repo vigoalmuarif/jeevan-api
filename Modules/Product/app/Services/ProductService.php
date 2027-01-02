@@ -572,6 +572,9 @@ class ProductService
         if ($hasTaxIdColumn) {
             $keys[] = 'tax_id';
         }
+        if (Schema::hasColumn('products', 'send_to_kitchen')) {
+            $keys[] = 'send_to_kitchen';
+        }
 
         $attributes = array_intersect_key($data, array_flip($keys));
         if ($isCreate && ($data['type'] ?? null) === 'service' && ! array_key_exists('track_stock', $data)) {

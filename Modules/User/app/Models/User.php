@@ -20,7 +20,7 @@ class User extends Authenticatable
 {
     use BelongsToMerchant, HasApiTokens, HasRoles, Notifiable, SoftDeletes;
 
-    protected $fillable = ['merchant_id', 'name', 'email', 'username', 'phone', 'avatar', 'password', 'is_active', 'is_all_branches'];
+    protected $fillable = ['merchant_id', 'name', 'email', 'username', 'phone', 'avatar', 'signature_path', 'signature_title', 'password', 'is_active', 'is_all_branches'];
 
     protected string $guard_name = 'merchant';
 

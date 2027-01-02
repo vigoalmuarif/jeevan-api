@@ -9,6 +9,7 @@ use Modules\Purchase\Http\Controllers\PurchaseAttachmentController;
 use Modules\Purchase\Http\Controllers\PurchaseInvoiceController;
 use Modules\Purchase\Http\Controllers\PurchaseOrderController;
 use Modules\Purchase\Http\Controllers\PurchasePaymentController;
+use Modules\Purchase\Http\Controllers\PurchaseReportController;
 use Modules\Purchase\Http\Controllers\PurchaseReturnController;
 use Modules\Purchase\Http\Controllers\PurchaseSettingsController;
 use Modules\Purchase\Http\Controllers\SupplierCatalogController;
@@ -212,6 +213,12 @@ Route::middleware([
     // Purchase Analytics & Vendor Performance Scorecard (Tahap 5A)
     Route::get('analytics/overview', [PurchaseAnalyticsController::class, 'overview'])
         ->middleware('role_or_permission:owner|purchase.order.view|purchase.invoice.view');
+
+    // Purchase Summary Report per Supplier & Product (Fase 2)
+    Route::prefix('reports')->middleware('role_or_permission:owner|purchase.invoice.view|purchase.order.view')->group(function () {
+        Route::get('summary', [PurchaseReportController::class, 'summary']);
+        Route::get('summary/export', [PurchaseReportController::class, 'exportSummary']);
+    });
 
     // Multi-Level Approval Matrix Rules (Tahap 5B)
     Route::get('approval-rules/options', [PurchaseApprovalRuleController::class, 'options'])

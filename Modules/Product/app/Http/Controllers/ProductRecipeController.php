@@ -9,14 +9,54 @@ use Illuminate\Http\Request;
 use Illuminate\Routing\Controller;
 use Illuminate\Validation\Rule;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Product\Http\Requests\ImportProductRecipeRequest;
 use Modules\Product\Http\Requests\UpsertProductRecipeRequest;
+use Modules\Product\Services\ProductRecipeImportExportService;
 use Modules\Product\Services\ProductRecipeService;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class ProductRecipeController extends Controller
 {
     public function __construct(
         private readonly ProductRecipeService $service,
+        private readonly ProductRecipeImportExportService $importExportService,
     ) {}
+
+    public function importTemplate(): BinaryFileResponse
+    {
+        return $this->importExportService->downloadTemplate();
+    }
+
+    public function exportExcel(): BinaryFileResponse
+    {
+        return $this->importExportService->exportExisting();
+    }
+
+    public function importPreview(ImportProductRecipeRequest $request): JsonResponse
+    {
+        $result = $this->importExportService->preview(
+            file: $request->file('file'),
+            options: $request->validated(),
+        );
+
+        return response()->json([
+            'data' => $result,
+            'message' => $result['valid'] ? 'Validasi resep berhasil tanpa error.' : 'Ditemukan kesalahan validasi pada file Excel.',
+        ]);
+    }
+
+    public function importCommit(ImportProductRecipeRequest $request): JsonResponse
+    {
+        $result = $this->importExportService->import(
+            file: $request->file('file'),
+            options: $request->validated(),
+        );
+
+        return response()->json([
+            'data' => $result,
+            'message' => 'Import resep & BOM berhasil disimpan.',
+        ], 201);
+    }
 
     public function index(Request $request): JsonResponse
     {

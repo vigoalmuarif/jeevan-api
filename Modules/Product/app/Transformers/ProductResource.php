@@ -57,6 +57,7 @@ class ProductResource extends JsonResource
             'track_stock' => (bool) $this->track_stock,
             'can_be_sold' => (bool) $this->can_be_sold,
             'can_be_purchased' => (bool) ($this->can_be_purchased ?? true),
+            'send_to_kitchen' => (bool) ($this->send_to_kitchen ?? true),
             'is_taxable' => (bool) $this->is_taxable,
             'tax_id' => $this->tax_id !== null ? (int) $this->tax_id : null,
             'tax' => $this->whenLoaded('tax', fn () => $this->tax ? [

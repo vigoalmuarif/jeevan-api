@@ -10,5 +10,6 @@
     "Partner": true,
     "Purchase": true,
     "ExtPurchaseRequest": true,
-    "Sales": true
+    "Sales": true,
+    "Dashboard": true
 }

@@ -1,6 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
+use Modules\Inventory\Http\Controllers\InventoryReportController;
 use Modules\Inventory\Http\Controllers\InventorySettingsController;
 use Modules\Inventory\Http\Controllers\StockAdjustmentController;
 use Modules\Inventory\Http\Controllers\StockBatchController;
@@ -129,9 +130,15 @@ Route::middleware([
         Route::post('/{stockOpname}/import-csv', [StockOpnameController::class, 'importWorksheet'])
             ->whereNumber('stockOpname')
             ->middleware('role_or_permission:owner|inventory.opname.count|inventory.opname.create');
+        Route::post('/{stockOpname}/import-worksheet', [StockOpnameController::class, 'importWorksheet'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.count|inventory.opname.create');
         Route::get('/{stockOpname}/export-variance', [StockOpnameController::class, 'exportVariance'])
             ->whereNumber('stockOpname')
             ->middleware('role_or_permission:owner|inventory.opname.view|inventory.opname.approve|inventory.report');
+        Route::get('/{stockOpname}/pdf', [StockOpnameController::class, 'pdf'])
+            ->whereNumber('stockOpname')
+            ->middleware('role_or_permission:owner|inventory.opname.view|inventory.opname.approve');
     });
 
     Route::prefix('stock-adjustments')->name('stock-adjustments.')->group(function () {
@@ -145,6 +152,12 @@ Route::middleware([
             ->middleware('role_or_permission:owner|inventory.adjustment.create|inventory.adjustment.view');
         Route::get('/export', [StockAdjustmentController::class, 'export'])
             ->middleware('role_or_permission:owner|inventory.report|inventory.adjustment.view');
+        Route::get('/import/template', [StockAdjustmentController::class, 'importTemplate'])
+            ->middleware('role_or_permission:owner|inventory.adjustment.create');
+        Route::post('/import/preview', [StockAdjustmentController::class, 'importPreview'])
+            ->middleware(['role_or_permission:owner|inventory.adjustment.create', 'throttle:15,1']);
+        Route::post('/import', [StockAdjustmentController::class, 'importCommit'])
+            ->middleware(['role_or_permission:owner|inventory.adjustment.create', 'throttle:15,1']);
         Route::get('/', [StockAdjustmentController::class, 'index'])
             ->middleware('role_or_permission:owner|inventory.adjustment.view');
         Route::get('/{stockAdjustment}', [StockAdjustmentController::class, 'show'])
@@ -201,6 +214,9 @@ Route::middleware([
         Route::post('/{stockTransfer}/cancel', [StockTransferController::class, 'cancel'])
             ->whereNumber('stockTransfer')
             ->middleware('role_or_permission:owner|inventory.transfer.cancel');
+        Route::get('/{stockTransfer}/pdf', [StockTransferController::class, 'pdf'])
+            ->whereNumber('stockTransfer')
+            ->middleware('role_or_permission:owner|inventory.transfer.view');
     });
 
     Route::prefix('stock-requests')->name('stock-requests.')->group(function () {
@@ -245,5 +261,14 @@ Route::middleware([
         Route::post('/{stockRequest}/convert-to-purchase-request', [StockRequestController::class, 'convertToPurchaseRequest'])
             ->whereNumber('stockRequest')
             ->middleware('role_or_permission:owner|inventory.request.approve|purchase.request.create');
+        Route::get('/{stockRequest}/pdf', [StockRequestController::class, 'pdf'])
+            ->whereNumber('stockRequest')
+            ->middleware('role_or_permission:owner|inventory.request.view|inventory.transfer.view|inventory.view');
+    });
+
+    // Inventory Reports (Valuasi Persediaan, Stok Mati & Stock Loss)
+    Route::prefix('inventory/reports')->middleware('role_or_permission:owner|inventory.view|inventory.report')->group(function () {
+        Route::get('valuation', [InventoryReportController::class, 'valuation']);
+        Route::get('valuation/export', [InventoryReportController::class, 'exportValuation']);
     });
 });

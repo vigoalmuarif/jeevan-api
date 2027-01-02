@@ -8,15 +8,19 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Routing\Controller;
+use Modules\Core\Helpers\MerchantContext;
 use Modules\Core\Http\Requests\StoreCashTransactionRequest;
 use Modules\Core\Http\Requests\TransferCashRequest;
+use Modules\Core\Models\CashTransaction;
 use Modules\Core\Services\CashLedgerService;
+use Modules\Core\Services\DocumentPdfService;
 use Modules\Core\Transformers\CashTransactionResource;
 
 class CashLedgerController extends Controller
 {
     public function __construct(
         private readonly CashLedgerService $ledgerService,
+        private readonly DocumentPdfService $pdfService,
     ) {}
 
     public function index(Request $request): JsonResponse
@@ -83,5 +87,43 @@ class CashLedgerController extends Controller
             'Content-Disposition' => 'attachment; filename="'.$csv['filename'].'"',
             'Cache-Control' => 'no-store, no-cache',
         ]);
+    }
+
+    public function pdf(Request $request, int $transaction): Response
+    {
+        $merchantId = (int) MerchantContext::getOrFail()->id;
+        $record = CashTransaction::query()
+            ->with(['account', 'counterpartyAccount', 'branch', 'creator', 'voider'])
+            ->where('merchant_id', $merchantId)
+            ->findOrFail($transaction);
+
+        $isVoided = $record->voided_at !== null;
+        $docNumber = (string) ($record->transaction_number ?: 'CASH-'.$record->id);
+        $title = $record->direction === 'in'
+            ? 'BUKTI KAS / BANK MASUK'
+            : 'BUKTI KAS / BANK KELUAR';
+
+        $pdf = $this->pdfService->render(
+            'cash_voucher',
+            'core::pdf.cash-voucher',
+            [
+                'documentTitle' => $title,
+                'documentNumber' => $docNumber,
+                'status' => $isVoided ? 'voided' : 'posted',
+                'statusLabel' => $isVoided ? 'Dibatalkan (Void)' : 'Sah / Posted',
+                'transaction' => $record,
+            ],
+            $record->branch_id ? (int) $record->branch_id : null,
+            null,
+            null,
+            [
+                'creator' => $record->creator,
+                'approver' => null,
+            ],
+        );
+
+        $filename = $this->pdfService->safeFilename('CASH', $docNumber);
+
+        return $this->pdfService->toResponse($pdf, $filename, $request->boolean('download'));
     }
 }

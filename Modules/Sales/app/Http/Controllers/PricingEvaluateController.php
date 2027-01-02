@@ -8,9 +8,9 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Routing\Controller;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 use Modules\Core\Helpers\MerchantContext;
+use Modules\Core\Helpers\SchemaCache;
 use Modules\Sales\Enums\SalesDiscountType;
 use Modules\Sales\Enums\SalesOrderType;
 use Modules\Sales\Http\Requests\EvaluatePricingRequest;
@@ -49,7 +49,7 @@ class PricingEvaluateController extends Controller
             : 0.0;
 
         $priceListId = ! empty($data['price_list_id']) ? (int) $data['price_list_id'] : null;
-        if ($priceListId !== null && Schema::hasTable('price_lists')) {
+        if ($priceListId !== null && SchemaCache::hasTable('price_lists')) {
             $valid = DB::table('price_lists')
                 ->where('id', $priceListId)
                 ->where('merchant_id', $merchantId)
